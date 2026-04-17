@@ -885,6 +885,57 @@ def _extract_email_body(payload, max_chars=3000):
     return ""
 
 
+_GH_CODE_TRIGGERS = [
+    "security code",
+    "copy and paste this code",
+    "verification code",
+    "your code is",
+    "enter this code",
+]
+_GH_CODE_RE = re.compile(r'\b(\d{6})\b')
+
+
+def _extract_gh_verification_code(body: str) -> str | None:
+    """Return a 6-digit verification code from a Greenhouse email body, or None."""
+    if not body:
+        return None
+    lower = body.lower()
+    for trigger in _GH_CODE_TRIGGERS:
+        idx = lower.find(trigger)
+        if idx != -1:
+            m = _GH_CODE_RE.search(body[idx: idx + 200])
+            if m:
+                return m.group(1)
+    m = _GH_CODE_RE.search(body)
+    return m.group(1) if m else None
+
+
+def fetch_greenhouse_verification_code(max_age_seconds: int = 300) -> str | None:
+    """Search Gmail for a recent Greenhouse verification code and return it, or None."""
+    import time as _t
+    try:
+        creds = _get_gmail_credentials()
+        if not creds:
+            return None
+        svc = build("gmail", "v1", credentials=creds)
+        after_epoch = int(_t.time()) - max_age_seconds
+        q = (
+            f"from:(no-reply@us.greenhouse-mail.io OR no-reply@greenhouse-mail.io) "
+            f"after:{after_epoch}"
+        )
+        res = svc.users().messages().list(userId="me", q=q, maxResults=5).execute()
+        for msg_ref in res.get("messages", []):
+            msg = svc.users().messages().get(
+                userId="me", id=msg_ref["id"], format="full"
+            ).execute()
+            code = _extract_gh_verification_code(_extract_email_body(msg["payload"]))
+            if code:
+                return code
+    except Exception:
+        pass
+    return None
+
+
 def _match_company(sender, subject, companies, body=""):
     _, addr = parseaddr(sender)
     addr_l  = addr.lower()
@@ -2790,8 +2841,6 @@ def _render_apply_col(col, pid: int, url: str, fit_bucket: str,
                       apply_screenshot: str | None = None):
     """Render auto-apply controls in the Apply column for a greenhouse row."""
     apply_status = apply_status or "not_started"
-    if fit_bucket != "approved_auto_apply":
-        return  # non-auto-apply rows: ✓ column handles manual marking
 
     if apply_status == "not_started":
         if col.button("🤖 Auto Apply", key=f"gh_aa_{pid}", use_container_width=True):
@@ -4223,189 +4272,189 @@ def render_stats_tab():
     active = max(total - rej_ct, 0)
 
     # ── Summary cards ──
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Total Applications", total)
-    c2.metric("Active",             active)
-    c3.metric("Rejected",           rej_ct)
+    with st.expander("📊 Summary", expanded=True):
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Total Applications", total)
+        c2.metric("Active",             active)
+        c3.metric("Rejected",           rej_ct)
 
-    # ── Time-to-rejection metrics (application-level timing) ──
-    if timing_rows:
-        timing_df = pd.DataFrame(timing_rows, columns=["applied_date", "rejected_at"])
-        timing_df["applied_date"] = pd.to_datetime(timing_df["applied_date"], errors="coerce")
-        timing_df["rejected_at"]  = pd.to_datetime(timing_df["rejected_at"],  errors="coerce")
-        timing_df = timing_df.dropna()
-        if not timing_df.empty:
-            timing_df["days_to_reject"] = (timing_df["rejected_at"] - timing_df["applied_date"]).dt.days.clip(lower=0)
-            st.markdown("")
-            avg_rej = timing_df["days_to_reject"].mean()
-            med_rej = timing_df["days_to_reject"].median()
-            pct_3d  = (timing_df["days_to_reject"] <= 3).mean()
-            t1, t2, t3 = st.columns(3)
-            t1.metric("Avg days to rejection",    f"{avg_rej:.0f}d")
-            t2.metric("Median days to rejection", f"{med_rej:.0f}d")
-            t3.metric("Rejected within 3 days",   f"{pct_3d:.0%}",
-                      help="High % may indicate ATS/resume screening rather than manual review")
-
-    st.markdown("---")
+        # ── Time-to-rejection metrics (application-level timing) ──
+        if timing_rows:
+            timing_df = pd.DataFrame(timing_rows, columns=["applied_date", "rejected_at"])
+            timing_df["applied_date"] = pd.to_datetime(timing_df["applied_date"], errors="coerce")
+            timing_df["rejected_at"]  = pd.to_datetime(timing_df["rejected_at"],  errors="coerce")
+            timing_df = timing_df.dropna()
+            if not timing_df.empty:
+                timing_df["days_to_reject"] = (timing_df["rejected_at"] - timing_df["applied_date"]).dt.days.clip(lower=0)
+                st.markdown("")
+                avg_rej = timing_df["days_to_reject"].mean()
+                med_rej = timing_df["days_to_reject"].median()
+                pct_3d  = (timing_df["days_to_reject"] <= 3).mean()
+                t1, t2, t3 = st.columns(3)
+                t1.metric("Avg days to rejection",    f"{avg_rej:.0f}d")
+                t2.metric("Median days to rejection", f"{med_rej:.0f}d")
+                t3.metric("Rejected within 3 days",   f"{pct_3d:.0%}",
+                          help="High % may indicate ATS/resume screening rather than manual review")
 
     # ── Chart: applications + rejections (toggled view) ──
-    chart_view = st.radio(
-        "chart_view", ["Last 14 days", "Last 30 days", "Last 12 weeks"],
-        horizontal=True, label_visibility="collapsed", key="stats_chart_view",
-    )
-
-    if chart_view in ("Last 14 days", "Last 30 days"):
-        n_days   = 14 if chart_view == "Last 14 days" else 30
-        _window_applied  = int((conf_df["days_ago"] <= n_days - 1).sum())
-        _window_rejected = int((rej_df["rejected_at"] >= (today - pd.Timedelta(days=n_days - 1))).sum())
-        _wc1, _wc2 = st.columns(2)
-        _wc1.metric(f"Applied (last {n_days}d)",   _window_applied)
-        _wc2.metric(f"Rejected (last {n_days}d)",  _window_rejected)
-        all_days = pd.date_range(end=today, periods=n_days, freq="D")
-
-        daily_apps = (
-            conf_df[conf_df["days_ago"] <= n_days - 1]
-            .groupby(conf_df["applied_date"].dt.normalize())
-            .size()
-            .rename("Applied")
-        )
-        rej_win   = rej_df[rej_df["rejected_at"] >= (today - pd.Timedelta(days=n_days - 1))].copy()
-        daily_rej = (
-            rej_win.groupby(rej_win["rejected_at"].dt.normalize()).size().rename("Rejections")
-            if not rej_win.empty else pd.Series(dtype=int, name="Rejections")
+    with st.expander("📈 Activity Chart", expanded=True):
+        chart_view = st.radio(
+            "chart_view", ["Last 14 days", "Last 30 days", "Last 12 weeks"],
+            horizontal=True, label_visibility="collapsed", key="stats_chart_view",
         )
 
-        daily = pd.concat([daily_apps, daily_rej], axis=1).fillna(0).astype(int)
-        daily = daily.reindex(all_days, fill_value=0)
-        chart_reset = daily.reset_index().rename(columns={"index": "day"})
-        chart_reset["label"] = chart_reset["day"].apply(lambda d: f"{d.month}/{d.day}")
-        label_order = chart_reset["label"].tolist()
-        chart_long = chart_reset.melt(id_vars=["day", "label"], var_name="Type", value_name="Count")
+        if chart_view in ("Last 14 days", "Last 30 days"):
+            n_days   = 14 if chart_view == "Last 14 days" else 30
+            _window_applied  = int((conf_df["days_ago"] <= n_days - 1).sum())
+            _window_rejected = int((rej_df["rejected_at"] >= (today - pd.Timedelta(days=n_days - 1))).sum())
+            _wc1, _wc2 = st.columns(2)
+            _wc1.metric(f"Applied (last {n_days}d)",   _window_applied)
+            _wc2.metric(f"Rejected (last {n_days}d)",  _window_rejected)
+            all_days = pd.date_range(end=today, periods=n_days, freq="D")
 
-    else:  # Last 12 weeks
-        _window_applied  = int((conf_df["days_ago"] <= 84).sum())
-        _window_rejected = int((rej_df["rejected_at"] >= (today - pd.Timedelta(weeks=12))).sum())
-        _wc1, _wc2 = st.columns(2)
-        _wc1.metric("Applied (last 12wk)",   _window_applied)
-        _wc2.metric("Rejected (last 12wk)",  _window_rejected)
-        df12 = conf_df[conf_df["days_ago"] <= 84].copy()
-        weekly_apps = (
-            df12.groupby(df12["applied_date"].dt.to_period("W").apply(lambda p: p.start_time))
-            .size().rename("Applied")
-            if not df12.empty else pd.Series(dtype=int, name="Applied")
+            daily_apps = (
+                conf_df[conf_df["days_ago"] <= n_days - 1]
+                .groupby(conf_df["applied_date"].dt.normalize())
+                .size()
+                .rename("Applied")
+            )
+            rej_win   = rej_df[rej_df["rejected_at"] >= (today - pd.Timedelta(days=n_days - 1))].copy()
+            daily_rej = (
+                rej_win.groupby(rej_win["rejected_at"].dt.normalize()).size().rename("Rejections")
+                if not rej_win.empty else pd.Series(dtype=int, name="Rejections")
+            )
+
+            daily = pd.concat([daily_apps, daily_rej], axis=1).fillna(0).astype(int)
+            daily = daily.reindex(all_days, fill_value=0)
+            chart_reset = daily.reset_index().rename(columns={"index": "day"})
+            chart_reset["label"] = chart_reset["day"].apply(lambda d: f"{d.month}/{d.day}")
+            label_order = chart_reset["label"].tolist()
+            chart_long = chart_reset.melt(id_vars=["day", "label"], var_name="Type", value_name="Count")
+
+        else:  # Last 12 weeks
+            _window_applied  = int((conf_df["days_ago"] <= 84).sum())
+            _window_rejected = int((rej_df["rejected_at"] >= (today - pd.Timedelta(weeks=12))).sum())
+            _wc1, _wc2 = st.columns(2)
+            _wc1.metric("Applied (last 12wk)",   _window_applied)
+            _wc2.metric("Rejected (last 12wk)",  _window_rejected)
+            df12 = conf_df[conf_df["days_ago"] <= 84].copy()
+            weekly_apps = (
+                df12.groupby(df12["applied_date"].dt.to_period("W").apply(lambda p: p.start_time))
+                .size().rename("Applied")
+                if not df12.empty else pd.Series(dtype=int, name="Applied")
+            )
+            rej12 = rej_df[rej_df["rejected_at"] >= (today - pd.Timedelta(weeks=12))].copy()
+            weekly_rej = (
+                rej12.groupby(rej12["rejected_at"].dt.to_period("W").apply(lambda p: p.start_time))
+                .size().rename("Rejections")
+                if not rej12.empty else pd.Series(dtype=int, name="Rejections")
+            )
+            weekly = pd.concat([weekly_apps, weekly_rej], axis=1).fillna(0).astype(int)
+            this_monday = today - pd.Timedelta(days=today.weekday())
+            all_mondays = pd.date_range(end=this_monday, periods=12, freq="W-MON")
+            weekly = weekly.reindex(all_mondays, fill_value=0)
+            chart_reset = weekly.reset_index().rename(columns={"index": "week"})
+            chart_reset["label"] = chart_reset["week"].apply(lambda d: f"{d.month}/{d.day}")
+            label_order = chart_reset["label"].tolist()
+            chart_long = chart_reset.melt(id_vars=["week", "label"], var_name="Type", value_name="Count")
+
+        st.altair_chart(
+            alt.Chart(chart_long)
+            .mark_bar()
+            .encode(
+                x=alt.X("label:N", title=None, sort=label_order, axis=alt.Axis(labelAngle=0)),
+                xOffset=alt.XOffset("Type:N", scale=alt.Scale(domain=["Applied", "Rejections"])),
+                y=alt.Y("Count:Q", title="Count", axis=alt.Axis(tickMinStep=1)),
+                color=alt.Color(
+                    "Type:N",
+                    scale=alt.Scale(domain=["Applied", "Rejections"], range=["#3b82f6", "#ef4444"]),
+                    legend=alt.Legend(orient="top", title=None),
+                ),
+            )
+            .properties(height=250),
+            use_container_width=True,
         )
-        rej12 = rej_df[rej_df["rejected_at"] >= (today - pd.Timedelta(weeks=12))].copy()
-        weekly_rej = (
-            rej12.groupby(rej12["rejected_at"].dt.to_period("W").apply(lambda p: p.start_time))
-            .size().rename("Rejections")
-            if not rej12.empty else pd.Series(dtype=int, name="Rejections")
-        )
-        weekly = pd.concat([weekly_apps, weekly_rej], axis=1).fillna(0).astype(int)
-        this_monday = today - pd.Timedelta(days=today.weekday())
-        all_mondays = pd.date_range(end=this_monday, periods=12, freq="W-MON")
-        weekly = weekly.reindex(all_mondays, fill_value=0)
-        chart_reset = weekly.reset_index().rename(columns={"index": "week"})
-        chart_reset["label"] = chart_reset["week"].apply(lambda d: f"{d.month}/{d.day}")
-        label_order = chart_reset["label"].tolist()
-        chart_long = chart_reset.melt(id_vars=["week", "label"], var_name="Type", value_name="Count")
 
-    st.altair_chart(
-        alt.Chart(chart_long)
-        .mark_bar()
-        .encode(
-            x=alt.X("label:N", title=None, sort=label_order, axis=alt.Axis(labelAngle=0)),
-            xOffset=alt.XOffset("Type:N", scale=alt.Scale(domain=["Applied", "Rejections"])),
-            y=alt.Y("Count:Q", title="Count", axis=alt.Axis(tickMinStep=1)),
-            color=alt.Color(
-                "Type:N",
-                scale=alt.Scale(domain=["Applied", "Rejections"], range=["#3b82f6", "#ef4444"]),
-                legend=alt.Legend(orient="top", title=None),
-            ),
-        )
-        .properties(height=250),
-        use_container_width=True,
-    )
+        st.markdown("")
 
-    st.markdown("")
-
-    # ── Velocity ──
-    last7  = int((conf_df["days_ago"] <= 7).sum())
-    v1, v2 = st.columns(2)
-    v1.metric("Applied last 7 days", last7)
-    sorted_dates = conf_df["applied_date"].sort_values()
-    if len(sorted_dates) > 1:
-        avg_gap = sorted_dates.diff().dt.days.dropna().mean()
-        v2.metric("Avg days between apps", f"{avg_gap:.1f}d")
-
-    st.markdown("---")
+        # ── Velocity ──
+        last7  = int((conf_df["days_ago"] <= 7).sum())
+        v1, v2 = st.columns(2)
+        v1.metric("Applied last 7 days", last7)
+        sorted_dates = conf_df["applied_date"].sort_values()
+        if len(sorted_dates) > 1:
+            avg_gap = sorted_dates.diff().dt.days.dropna().mean()
+            v2.metric("Avg days between apps", f"{avg_gap:.1f}d")
 
     # ── Pipeline aging (active apps from applications table) ──
-    if active_rows:
-        active_df = pd.DataFrame(active_rows, columns=["company", "applied_date"])
-        active_df["applied_date"] = pd.to_datetime(active_df["applied_date"], errors="coerce")
-        active_df = active_df.dropna(subset=["applied_date"])
-        if not active_df.empty:
-            active_df["days_ago"] = (today - active_df["applied_date"]).dt.days
-            st.markdown("**Active pipeline**")
+    with st.expander("🔄 Active Pipeline", expanded=True):
+        if active_rows:
+            active_df = pd.DataFrame(active_rows, columns=["company", "applied_date"])
+            active_df["applied_date"] = pd.to_datetime(active_df["applied_date"], errors="coerce")
+            active_df = active_df.dropna(subset=["applied_date"])
+            if not active_df.empty:
+                active_df["days_ago"] = (today - active_df["applied_date"]).dt.days
 
-            def _simple_bucket(d):
-                if d <= 7:  return "0–7d"
-                if d <= 14: return "7–14d"
-                return "14+d"
+                def _simple_bucket(d):
+                    if d <= 7:  return "0–7d"
+                    if d <= 14: return "7–14d"
+                    return "14+d"
 
-            active_df["Bucket"] = active_df["days_ago"].apply(_simple_bucket)
-            bucket_order  = ["0–7d", "7–14d", "14+d"]
-            bucket_counts = active_df["Bucket"].value_counts().reindex(bucket_order, fill_value=0)
-            st.bar_chart(bucket_counts.rename("Active Applications"))
-
-    st.markdown("---")
+                active_df["Bucket"] = active_df["days_ago"].apply(_simple_bucket)
+                bucket_order  = ["0–7d", "7–14d", "14+d"]
+                bucket_counts = active_df["Bucket"].value_counts().reindex(bucket_order, fill_value=0)
+                st.bar_chart(bucket_counts.rename("Active Applications"))
+            else:
+                st.info("No active applications.")
+        else:
+            st.info("No active applications.")
 
     # ── All applications detail table ──
-    st.markdown("**All applications**")
-    col_f, _ = st.columns([1, 3])
-    with col_f:
-        detail_days = st.selectbox(
-            "Since",
-            options=[14, 30, 60, 90, 180, 365],
-            index=2,
-            format_func=lambda d: f"Last {d} days",
-            key="stats_detail_days",
-            label_visibility="collapsed",
-        )
+    with st.expander("📋 All Applications", expanded=True):
+        col_f, _ = st.columns([1, 3])
+        with col_f:
+            detail_days = st.selectbox(
+                "Since",
+                options=[14, 30, 60, 90, 180, 365],
+                index=2,
+                format_func=lambda d: f"Last {d} days",
+                key="stats_detail_days",
+                label_visibility="collapsed",
+            )
 
-    cutoff = (today - pd.Timedelta(days=detail_days)).date()
-    with get_conn() as _conn:
-        detail_rows = _conn.execute(
-            "SELECT id, company_name, job_title, applied_date, rejected_at "
-            "FROM applications WHERE applied_date IS NOT NULL "
-            "AND job_title IS NOT NULL AND TRIM(job_title) != '' AND job_title != '(unknown)' "
-            "AND applied_date >= ? "
-            "ORDER BY applied_date DESC",
-            (cutoff.isoformat(),),
-        ).fetchall()
+        cutoff = (today - pd.Timedelta(days=detail_days)).date()
+        with get_conn() as _conn:
+            detail_rows = _conn.execute(
+                "SELECT id, company_name, job_title, applied_date, rejected_at "
+                "FROM applications WHERE applied_date IS NOT NULL "
+                "AND job_title IS NOT NULL AND TRIM(job_title) != '' AND job_title != '(unknown)' "
+                "AND applied_date >= ? "
+                "ORDER BY applied_date DESC",
+                (cutoff.isoformat(),),
+            ).fetchall()
 
-    if detail_rows:
-        hdr = st.columns([3, 3, 2, 2, 1])
-        for col, label in zip(hdr, ["Company", "Job Title", "Applied", "Rejected", ""]):
-            col.markdown(f"**{label}**")
-        st.divider()
-        for app_id, company, title, applied, rejected in detail_rows:
-            applied_str  = str(applied)[:10]  if applied  else "—"
-            rejected_str = str(rejected)[:10] if rejected else "—"
-            row = st.columns([3, 3, 2, 2, 1])
-            row[0].write(company)
-            row[1].write(title)
-            row[2].write(applied_str)
-            row[3].write(rejected_str)
-            if row[4].button("🗑", key=f"del_app_{app_id}", help="Delete this entry"):
-                with get_conn() as _c:
-                    _c.execute("DELETE FROM email_classifications WHERE application_id=?", (app_id,))
-                    _c.execute("DELETE FROM applications WHERE id=?", (app_id,))
-                    _c.commit()
-                _load_stats_data.clear()
-                st.rerun()
-    else:
-        st.info(f"No applications with titles in the last {detail_days} days.")
+        if detail_rows:
+            hdr = st.columns([3, 3, 2, 2, 1])
+            for col, label in zip(hdr, ["Company", "Job Title", "Applied", "Rejected", ""]):
+                col.markdown(f"**{label}**")
+            st.divider()
+            for app_id, company, title, applied, rejected in detail_rows:
+                applied_str  = str(applied)[:10]  if applied  else "—"
+                rejected_str = str(rejected)[:10] if rejected else "—"
+                row = st.columns([3, 3, 2, 2, 1])
+                row[0].write(company)
+                row[1].write(title)
+                row[2].write(applied_str)
+                row[3].write(rejected_str)
+                if row[4].button("🗑", key=f"del_app_{app_id}", help="Delete this entry"):
+                    with get_conn() as _c:
+                        _c.execute("DELETE FROM email_classifications WHERE application_id=?", (app_id,))
+                        _c.execute("DELETE FROM applications WHERE id=?", (app_id,))
+                        _c.commit()
+                    _load_stats_data.clear()
+                    st.rerun()
+        else:
+            st.info(f"No applications with titles in the last {detail_days} days.")
 
 
 def _age_badge_html(d):

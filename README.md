@@ -1,18 +1,6 @@
-# Job Apply Tracker
+# Job Application Tracker
 
-A personal job application tracker with Gmail sync, auto-apply, and job fit scoring — built with Streamlit.
-
----
-
-## Features
-
-- **Companies tab** — track companies sorted into Need Action / Applied / Checked / Never Applied
-- **Gmail Sync** — auto-detects confirmation, rejection, and interview emails
-- **Jobs tab** — track specific roles (To Do → Applied → Interviewing → Offer)
-- **Greenhouse / Lever tabs** — enriched job listings from ATS platforms
-- **Auto Applier** — automatically fills and submits Greenhouse applications
-- **Job Fit Scorer** — scores job postings against a configurable rubric
-- **Q&A Bank** — store reusable answers per company for application questions
+A personal job application tracker with Gmail sync, built with Streamlit. Track companies, log applications, and automatically detect confirmation emails from your inbox.
 
 ---
 
@@ -20,31 +8,42 @@ A personal job application tracker with Gmail sync, auto-apply, and job fit scor
 
 ### 1. Check if Python is installed
 
+Open a terminal:
+- **Windows** → search for **PowerShell** in the Start menu
+- **Mac** → open **Terminal** (Applications → Utilities → Terminal)
+
+Run:
 ```
 python --version
 ```
 
-You need Python 3.9+. Download from [python.org](https://www.python.org/downloads/) if needed.
+If you see something like `Python 3.11.2` you're good. If you get an error or a version below 3.9, install Python from **[python.org](https://www.python.org/downloads/)**.
 
-> **Windows tip:** During installation, check **"Add Python to PATH"**.
+> **Windows tip:** During installation, check **"Add Python to PATH"** before clicking Install.
 
 ---
 
 ### 2. Download the app
 
-```
-git clone https://github.com/hiralhp/jobApply.git
-cd jobApply
-```
+Click **Code → Download ZIP** at the top of this page and unzip it anywhere on your computer.
 
-Or click **Code → Download ZIP** and unzip it.
+Or if you have Git:
+```
+git clone https://github.com/hiralhp/jobApplicationTracker.git
+```
 
 ---
 
 ### 3. Install dependencies
 
+In your terminal, navigate to the folder where you unzipped the app:
 ```
-pip install -r requirements.txt
+cd path/to/jobApplicationTracker
+```
+
+Then install the required packages:
+```
+pip install streamlit pandas google-auth-oauthlib google-auth-httplib2 google-api-python-client
 ```
 
 ---
@@ -55,27 +54,19 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Opens at `http://localhost:8501`. Data is stored locally in `job_tracker.db`.
+A browser window will open automatically at `http://localhost:8501`. Your data is stored locally in `job_tracker.db` — nobody else can see it.
 
 ---
 
 ## Gmail Sync
 
-Open the **⚙️ Gmail Setup** tab for step-by-step instructions on connecting your Gmail account.
+Once the app is running, open the **⚙️ Gmail Setup** tab for step-by-step instructions on connecting your Gmail account.
 
 ---
 
-## Auto Applier
+## Features
 
-Runs enrichment scripts to populate Greenhouse/Lever job listings, then auto-submits applications:
-
-```
-python scripts/greenhouse_enricher.py
-python scripts/lever_enricher.py
-```
-
----
-
-## Job Fit Scoring
-
-Edit `scoring_config.json` to define your ideal job criteria. The scorer rates each listing and highlights the best matches.
+- **Companies tab** — track companies sorted into Need Action / Applied / Checked
+- **Gmail Sync** — auto-detects application confirmation emails
+- **Jobs tab** — track specific roles with statuses (To Do → Applied → Interviewing → Offer)
+- **Add Company** — log companies with applied dates, careers URLs, and notes

@@ -39,9 +39,7 @@
       "Bash(grep Version:*)",
       "Bash(pip install:*)",
       "Bash(ls C:\\\\Users\\\\patel\\\\claudProjects\\\\jobTracker\\\\tests\\\\test_greenhouse_apply*:*)",
-      "WebFetch(domain:job-boards.greenhouse.io)",
-      "Bash(git remote set-url origin https://github.com/hiralhp/jobApply.git && git push origin main 2>&1)",
-      "Bash(git add . && git commit -m \"$\\(cat <<'EOF'\nAdd untracked files and stage all modifications\n\nCo-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>\nEOF\n\\)\" && git push origin main 2>&1)"
+      "WebFetch(domain:job-boards.greenhouse.io)"
     ]
   }
 }

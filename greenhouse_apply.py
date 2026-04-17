@@ -540,6 +540,30 @@ def _do_apply(page, job_url: str, profile: dict) -> dict:
 
     submit.click()
 
+    # ── Verification code handling ─────────────────────────────────
+    time.sleep(2.0)
+    _ver_field = _detect_verification_field(frame)
+    if _ver_field:
+        _log("[gh-apply] verification/security code field detected — fetching from Gmail")
+        try:
+            from app import fetch_greenhouse_verification_code
+            _code = fetch_greenhouse_verification_code()
+        except Exception as _ce:
+            _log(f"[gh-apply] could not call fetch_greenhouse_verification_code: {_ce}")
+            _code = None
+        if not _code:
+            return _needs_review(
+                "Verification code required but could not retrieve it from Gmail.",
+                _save_screenshot(page),
+            )
+        _log(f"[gh-apply] filling verification code={_code!r}")
+        _ver_field.fill(_code)
+        time.sleep(0.5)
+        _ver_submit = _find_submit()
+        if _ver_submit:
+            _ver_submit.click()
+            _log("[gh-apply] re-submitted after verification code")
+
     # ── Post-submit pause (for 2FA / CAPTCHA verification) ────────
     _pause_secs = int(profile.get("pre_submit_pause_seconds", 0))
     if _pause_secs > 0:
@@ -590,6 +614,40 @@ def _do_apply(page, job_url: str, profile: dict) -> dict:
         "Clicked submit but confirmation not detected — please verify manually."
         + _manual_note
     )
+
+
+# ── Verification-code helpers ──────────────────────────────────────────────────
+
+_VERIF_SELECTORS = [
+    "input[name*='security_code']",
+    "input[name*='verification_code']",
+    "input[id*='security_code']",
+    "input[id*='verification_code']",
+    "input[placeholder*='security code']",
+    "input[placeholder*='verification']",
+    "input[aria-label*='security code']",
+    "input[aria-label*='verification']",
+]
+
+
+def _detect_verification_field(frame):
+    """Return a visible verification/security-code input, or None."""
+    for sel in _VERIF_SELECTORS:
+        el = _query(frame, sel)
+        if el:
+            return el
+    try:
+        for el in frame.query_selector_all(
+            "input[type='text'], input[type='number'], input:not([type])"
+        ):
+            if not el.is_visible():
+                continue
+            lbl = _norm(_elem_label_text(el))
+            if "security code" in lbl or "verification code" in lbl:
+                return el
+    except Exception:
+        pass
+    return None
 
 
 # ── Frame / element helpers ────────────────────────────────────────────────────
