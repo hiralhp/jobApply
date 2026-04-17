@@ -3,8 +3,11 @@ import os
 import re
 import base64
 import streamlit as st
+import streamlit.components.v1 as _st_components
 import sqlite3
-from datetime import date, datetime, timedelta
+import urllib.request
+import urllib.error
+from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from email.utils import parseaddr
 from urllib.parse import urlparse
@@ -13,6 +16,7 @@ import altair as alt
 
 from email_classifier import classify_email
 from email_classifier.config import ATS_DOMAINS
+from job_fit_scorer import load_scoring_config, save_scoring_config, score_job, score_to_color
 
 try:
     from google.oauth2.credentials import Credentials
@@ -23,7 +27,29 @@ try:
 except ImportError:
     GMAIL_AVAILABLE = False
 
-DB_PATH = "job_tracker.db"
+DB_PATH     = "job_tracker.db"
+CONFIG_FILE = "config.json"
+
+
+def _load_config() -> dict:
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE) as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def _save_config(updates: dict):
+    data = _load_config()
+    data.update(updates)
+    with open(CONFIG_FILE, "w") as f:
+        json.dump(data, f, indent=2)
+
+
+def _get_llm_key() -> str:
+    return os.environ.get("GROQ_API_KEY") or _load_config().get("groq_api_key", "")
 
 
 CSS = """
@@ -298,6 +324,12 @@ def init_db():
         for col, typedef in new_app_cols.items():
             if col not in app_cols:
                 conn.execute(f"ALTER TABLE applications ADD COLUMN {col} {typedef}")
+        # greenhouse_url column on companies
+        existing_co_cols = {row[1] for row in conn.execute("PRAGMA table_info(companies)")}
+        if "greenhouse_url" not in existing_co_cols:
+            conn.execute("ALTER TABLE companies ADD COLUMN greenhouse_url TEXT")
+        if "lever_url" not in existing_co_cols:
+            conn.execute("ALTER TABLE companies ADD COLUMN lever_url TEXT")
         # job_postings table
         conn.execute("""
             CREATE TABLE IF NOT EXISTS job_postings (
@@ -308,6 +340,63 @@ def init_db():
                 date_added  DATE    NOT NULL,
                 status      TEXT    NOT NULL DEFAULT 'To Do',
                 notes       TEXT    DEFAULT ''
+            )
+        """)
+        existing_jp_cols = {row[1] for row in conn.execute("PRAGMA table_info(job_postings)")}
+        if "source" not in existing_jp_cols:
+            conn.execute("ALTER TABLE job_postings ADD COLUMN source TEXT DEFAULT 'manual'")
+        if "greenhouse_job_id" not in existing_jp_cols:
+            conn.execute("ALTER TABLE job_postings ADD COLUMN greenhouse_job_id TEXT DEFAULT ''")
+        # rich Greenhouse metadata columns (added for scoring / backfill)
+        rich_jp_cols = {
+            "location":           "TEXT DEFAULT ''",
+            "updated_at":         "TEXT DEFAULT ''",
+            "first_published_at": "TEXT DEFAULT ''",
+            "department":         "TEXT DEFAULT ''",
+            "team":               "TEXT DEFAULT ''",
+            "employment_type":    "TEXT DEFAULT ''",
+            "workplace_type":     "TEXT DEFAULT ''",
+            "description_html":   "TEXT DEFAULT ''",
+            "description_text":   "TEXT DEFAULT ''",
+            "raw_json":           "TEXT DEFAULT ''",
+        }
+        for col, typedef in rich_jp_cols.items():
+            if col not in existing_jp_cols:
+                conn.execute(f"ALTER TABLE job_postings ADD COLUMN {col} {typedef}")
+        # fit scoring columns (greenhouse-only)
+        scoring_cols = {
+            "fit_score":          "INTEGER",
+            "fit_bucket":         "TEXT",
+            "fit_reason":         "TEXT",
+            "fit_breakdown_json": "TEXT",
+            "hard_reject_reason": "TEXT",
+        }
+        for col, typedef in scoring_cols.items():
+            if col not in existing_jp_cols:
+                conn.execute(f"ALTER TABLE job_postings ADD COLUMN {col} {typedef}")
+        # auto-apply tracking columns
+        apply_cols = {
+            "apply_status":       "TEXT DEFAULT 'not_started'",
+            "apply_attempted_at": "TEXT",
+            "apply_result":       "TEXT",
+            "apply_error":        "TEXT",
+            "applied_via_bot":    "INTEGER DEFAULT 0",
+            "apply_screenshot":   "TEXT",
+        }
+        for col, typedef in apply_cols.items():
+            if col not in existing_jp_cols:
+                conn.execute(f"ALTER TABLE job_postings ADD COLUMN {col} {typedef}")
+        # suppressed greenhouse jobs — stable "don't sync again" list
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS suppressed_greenhouse_jobs (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_key           TEXT    UNIQUE NOT NULL,
+                company           TEXT    DEFAULT '',
+                title             TEXT    DEFAULT '',
+                location          TEXT    DEFAULT '',
+                apply_url         TEXT    DEFAULT '',
+                greenhouse_job_id TEXT    DEFAULT '',
+                suppressed_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
         # email classifications log
@@ -351,6 +440,15 @@ def init_db():
         if version < 2:
             _backfill_v2(conn)
             conn.execute("PRAGMA user_version = 2")
+        if version < 3:
+            # Null out existing greenhouse scores so they are re-scored with
+            # the updated scorer config on next tab load.
+            conn.execute(
+                "UPDATE job_postings SET fit_score=NULL, fit_bucket=NULL, "
+                "fit_reason=NULL, fit_breakdown_json=NULL, hard_reject_reason=NULL "
+                "WHERE source='greenhouse'"
+            )
+            conn.execute("PRAGMA user_version = 3")
         conn.commit()
 
 
@@ -386,17 +484,30 @@ def log_application(company_name, job_title, applied_date, email_subject="", gma
     with get_conn() as conn:
         if gmail_msg_id:
             exists = conn.execute(
-                "SELECT 1 FROM applications WHERE source_confirmation_msg_id = ?",
+                "SELECT id, job_title FROM applications WHERE source_confirmation_msg_id = ?",
                 (gmail_msg_id,),
             ).fetchone()
             if exists:
+                # If we now have a title but the row doesn't, update it
+                if job_title and not exists[1]:
+                    conn.execute(
+                        "UPDATE applications SET job_title=?, job_title_normalized=? WHERE id=?",
+                        (job_title, _normalize_title(job_title), exists[0]),
+                    )
+                    conn.commit()
+                    _load_stats_data.clear()
                 return
-        exists = conn.execute(
-            "SELECT 1 FROM applications WHERE LOWER(company_name)=LOWER(?) AND applied_date=? "
-            "AND LOWER(COALESCE(job_title,''))=LOWER(COALESCE(?,''))",
-            (company_name, applied_date, job_title),
-        ).fetchone()
-        if not exists:
+            # msg_id passed uniqueness check — skip title/date dedup so each
+            # confirmation email (e.g. multiple OpenAI apps same day) gets its own row
+            should_insert = True
+        else:
+            existing = conn.execute(
+                "SELECT 1 FROM applications WHERE LOWER(company_name)=LOWER(?) AND applied_date=? "
+                "AND LOWER(COALESCE(job_title,''))=LOWER(COALESCE(?,''))",
+                (company_name, applied_date, job_title),
+            ).fetchone()
+            should_insert = not existing
+        if should_insert:
             norm_company = company_name.lower().strip() if company_name else None
             norm_title   = _normalize_title(job_title)
             conn.execute(
@@ -676,12 +787,29 @@ def _get_gmail_credentials():
     return creds
 
 
+_ARCHIVE_LABEL = "jobapps 2026"
+
+
+def _get_or_create_gmail_label(svc, name: str) -> str:
+    """Return the label ID for *name*, creating it if it doesn't exist."""
+    labels = svc.users().labels().list(userId="me").execute().get("labels", [])
+    for lbl in labels:
+        if lbl["name"].lower() == name.lower():
+            return lbl["id"]
+    created = svc.users().labels().create(userId="me", body={"name": name}).execute()
+    return created["id"]
+
+
 def trash_gmail_message(msg_id):
     creds = _get_gmail_credentials()
     if not creds:
         raise RuntimeError("Gmail credentials unavailable")
     svc = build("gmail", "v1", credentials=creds)
-    svc.users().messages().trash(userId="me", id=msg_id).execute()
+    label_id = _get_or_create_gmail_label(svc, _ARCHIVE_LABEL)
+    svc.users().messages().modify(
+        userId="me", id=msg_id,
+        body={"addLabelIds": [label_id], "removeLabelIds": ["INBOX"]},
+    ).execute()
 
 
 def trash_gmail_thread(thread_id):
@@ -689,7 +817,11 @@ def trash_gmail_thread(thread_id):
     if not creds:
         raise RuntimeError("Gmail credentials unavailable")
     svc = build("gmail", "v1", credentials=creds)
-    svc.users().threads().trash(userId="me", id=thread_id).execute()
+    label_id = _get_or_create_gmail_label(svc, _ARCHIVE_LABEL)
+    svc.users().threads().modify(
+        userId="me", id=thread_id,
+        body={"addLabelIds": [label_id], "removeLabelIds": ["INBOX"]},
+    ).execute()
 
 
 def _strip_html(html: str) -> str:
@@ -964,8 +1096,21 @@ def _age_bucket(days) -> str:
 
 
 _JOB_TITLE_PATTERNS = [
+    # "for the role of TITLE [at Company / . / end]"  — Netflix, Rippling, Figma, Immuta
+    r"\bfor the role of\s+([A-Z][^.!?\n]{2,79}?)(?=\s+at\s+[A-Z]|\s*[.!?]|\s*$)",
+    # "received your application for TITLE"  — Rippling, Nextdoor, Assembled, ClarityPay, Netflix subject
+    r"received your application for\s+([A-Z][^.!?\n]{2,79}?)(?=\s+at\s+[A-Z]|\s*[.!?]|\s*$)",
+    # "Application for TITLE at Company"  — LinkedIn subject
+    r"\bApplication for\s+([A-Z][^.!?\n]{2,79}?)\s+at\s+[A-Z]",
+    # "for the position TITLE"  — OKX body
+    r"\bfor the position\s+([A-Z][^.!?\n]{2,79}?)(?=\s*[.,!?]|\s+at\s+|\s+We\b|\s*$)",
+    # "applying to Company's TITLE position/role"  — DoorDash body
+    r"applying to [A-Z][^'.\n]*'s\s+([A-Z][^.!?\n]{2,79}?)\s+(?:position|role)\b",
+    # "applying to TITLE at Company"  — Coinbase body
+    r"applying to\s+([A-Z][^.!?\n]{2,79}?)\s+at\s+[A-Z][a-z]",
+    # "the R###### TITLE role/position"  — Capital One / Adobe job codes
+    r"\bthe\s+[A-Z]\d{4,}\s+([A-Z][^.!?\n]{2,79}?)\s+(?:role|position)\b",
     # "applying to the [Title] position/role"
-    # [^.!?\n] prevents crossing sentence boundaries
     r"appl(?:ying|ied|ication)\s+(?:to\s+)?(?:for\s+)?the\s+([^.!?\n]{3,80}?)\s+(?:position|role|opening|opportunity)\b",
     # "for the [Title] position/role"
     r"\bfor\s+the\s+([^.!?\n]{3,80}?)\s+(?:position|role|opening)\b",
@@ -1008,9 +1153,49 @@ def _extract_job_title(subject, body=""):
     return None
 
 
+_LLM_GARBAGE = ("please provide", "i need", "i don't have", "no email", "no body",
+                 "cannot extract", "unable to", "there is no", "not provided")
+
+def _extract_job_title_llm(subject: str, body: str = "") -> str | None:
+    """Extract job title via Groq (Llama 3). Falls back to regex if key not set or call fails."""
+    key = _get_llm_key()
+    if not key:
+        return _extract_job_title(subject, body)
+    try:
+        from groq import Groq
+        client = Groq(api_key=key)
+        body_snippet = (body or "").strip()[:1000]
+        if body_snippet:
+            content = f"Subject: {subject}\n\nBody:\n{body_snippet}"
+        else:
+            content = f"Subject: {subject}"
+        prompt = (
+            "Extract the job title from this job application confirmation email.\n"
+            "Return ONLY the job title (e.g. 'Senior Product Manager, Platform'). "
+            "If no specific title is present, return null."
+            f"\n\n{content}"
+        )
+        resp  = client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=80,
+            temperature=0,
+        )
+        title = resp.choices[0].message.content.strip().strip('"').strip("'")
+        if not title or title.lower() in ("null", "none", "n/a", "unknown"):
+            return None
+        if not (3 < len(title) < 120):
+            return None
+        if any(phrase in title.lower() for phrase in _LLM_GARBAGE):
+            return None
+        return title
+    except Exception:
+        return _extract_job_title(subject, body)
+
+
 def _match_application_for_email(company_name, subject, body):
     """Find the specific application row for a decision email.
-    
+
     Returns (application_id, match_method).
     """
     with get_conn() as conn:
@@ -1068,11 +1253,19 @@ def run_gmail_sync(days=3):
     except Exception as e:
         return [{"type": "error", "message": f"Gmail auth failed: {e}"}]
 
+    # Wire Groq key into LLM classifier (no-op if key not set or AI classify disabled)
+    from email_classifier.llm_stub import LlmClassifier
+    _cfg = _load_config()
+    LlmClassifier.configure(
+        key=_get_llm_key(),
+        enabled=bool(_cfg.get("groq_classify_emails", False)),
+    )
+
     companies = get_companies()
 
     email_terms = [f"from:{row[6]}" for row in companies if (row[6] or "").strip()]
     all_terms   = [f"from:{d}" for d in ATS_DOMAINS] + email_terms + _GMAIL_SUBJECT_TERMS
-    q = f"({' OR '.join(all_terms)}) newer_than:{days}d"
+    q = f"in:inbox ({' OR '.join(all_terms)}) newer_than:{days}d"
     try:
         msgs = []
         page_token = None
@@ -1187,7 +1380,7 @@ def run_gmail_sync(days=3):
                                company_row[5] or "", sender_addr_l)
 
             # Auto-log job title to applications table (runs for every confirmation email found)
-            log_application(company, _extract_job_title(subject, body),
+            log_application(company, _extract_job_title_llm(subject, body),
                             email_date.isoformat(), subject, gmail_msg_id=ref["id"])
 
             if key not in best:
@@ -1252,7 +1445,7 @@ def run_gmail_sync(days=3):
 
 def mark_company_rejected(company):
     """Set matching job postings to Rejected."""
-    for pid, co, _, _, _, status, _ in get_postings():
+    for pid, co, _, _, _, status, *__ in get_postings():
         if co.lower() == company.lower() and status != "Rejected":
             update_posting_status(pid, "Rejected")
 
@@ -1266,7 +1459,7 @@ def apply_gmail_match(company, email_date):
         )
         conn.commit()
     get_companies.clear()
-    for pid, co, _, _, _, status, _ in get_postings():
+    for pid, co, _, _, _, status, *__ in get_postings():
         if co.lower() == company.lower() and status in ("To Do", "In Progress"):
             update_posting_status(pid, "Applied")
 
@@ -1300,7 +1493,7 @@ def render_companies_tab():
 
     # ── split into 4 groups ──
     # r[7]=last_applied, r[2]=last_checked
-    never_applied_group = [r for r in companies if r[7] is None]
+    never_applied_group = [r for r in companies if r[7] is None and r[2] is None]
     never_applied_ids   = {r[0] for r in never_applied_group}
     applied_group = [r for r in companies if r[0] not in never_applied_ids and days_ago(r[7]) is not None and days_ago(r[7]) <= applied_max]
     applied_ids   = {r[0] for r in applied_group}
@@ -1318,7 +1511,7 @@ def render_companies_tab():
             )
         st.markdown('<hr style="border:none;border-top:1.5px solid #e5e7eb;margin:4px 0 6px">', unsafe_allow_html=True)
 
-    def render_rows(group, empty_msg="No companies here."):
+    def render_rows(group, empty_msg="No companies here.", permanent_delete=False):
         if not group:
             st.markdown(f'<div style="padding:1.5rem 0;text-align:center;color:#9ca3af;font-size:0.9rem">{empty_msg}</div>', unsafe_allow_html=True)
             return
@@ -1375,7 +1568,7 @@ def render_companies_tab():
                 c[3].markdown('<span style="color:#bdc1c6;font-size:0.82rem">—</span>', unsafe_allow_html=True)
 
             app_col, chk_col = c[4].columns(2)
-            if app_col.button("✓ Applied", key=f"app_{cid}", type="primary"):
+            if app_col.button("✓ Applied", key=f"co_app_{cid}", type="primary"):
                 mark_all_company_applied(name)
                 st.toast(f"Marked **{name}** as applied", icon="✅")
                 st.rerun()
@@ -1395,8 +1588,12 @@ def render_companies_tab():
                 st.session_state.editing_email_id = cid if st.session_state.editing_email_id != cid else None
                 st.session_state.editing_url_id   = None
 
-            if c[7].button("🗑", key=f"del_{cid}", help="Delete last application entry"):
-                delete_latest_application(cid, name)
+            del_help = "Permanently delete company" if permanent_delete else "Delete last application entry"
+            if c[7].button("🗑", key=f"del_{cid}", help=del_help):
+                if permanent_delete:
+                    delete_company(cid)
+                else:
+                    delete_latest_application(cid, name)
                 st.rerun()
 
             c[8].markdown(note_html, unsafe_allow_html=True)
@@ -1429,23 +1626,32 @@ def render_companies_tab():
 
             st.markdown('<hr class="row-divider">', unsafe_allow_html=True)
 
-    tab1, tab_never, tab2, tab3 = st.tabs([
-        f"Need Action  ({len(action_group)})",
-        f"Never Applied  ({len(never_applied_group)})",
-        f"Applied  ({len(applied_group)})",
-        f"Checked  ({len(checked_group)})",
-    ])
-    with tab1:
-        render_header()
+    if "co_subtab" not in st.session_state:
+        st.session_state["co_subtab"] = "action"
+    co_subtab = st.session_state["co_subtab"]
+
+    _labels = {
+        "action":        f"Need Action  ({len(action_group)})",
+        "never_applied": f"Never Applied  ({len(never_applied_group)})",
+        "applied":       f"Applied  ({len(applied_group)})",
+        "checked":       f"Checked  ({len(checked_group)})",
+    }
+    t1, t2, t3, t4 = st.columns(4)
+    for col, key in zip([t1, t2, t3, t4], _labels):
+        if col.button(_labels[key], key=f"_cotab_{key}",
+                      type="primary" if co_subtab == key else "secondary",
+                      use_container_width=True):
+            st.session_state["co_subtab"] = key
+            st.rerun()
+
+    render_header()
+    if co_subtab == "action":
         render_rows(action_group, empty_msg="✓ All caught up!")
-    with tab_never:
-        render_header()
-        render_rows(never_applied_group, empty_msg="No companies without applications.")
-    with tab2:
-        render_header()
+    elif co_subtab == "never_applied":
+        render_rows(never_applied_group, empty_msg="No companies without applications.", permanent_delete=True)
+    elif co_subtab == "applied":
         render_rows(applied_group, empty_msg="No recent applications.")
-    with tab3:
-        render_header()
+    else:
         render_rows(checked_group, empty_msg="No recent checks.")
 
     # ── edit expander (bulk notes) ──
@@ -1991,7 +2197,7 @@ STATUS_STYLE = {
 def get_postings():
     with get_conn() as conn:
         return conn.execute(
-            "SELECT id, company, role, url, date_added, status, notes FROM job_postings ORDER BY date_added ASC, company ASC"
+            "SELECT id, company, role, url, date_added, status, notes, source, greenhouse_job_id FROM job_postings ORDER BY date_added ASC, company ASC"
         ).fetchall()
 
 
@@ -2043,6 +2249,1844 @@ def delete_posting(posting_id):
     get_postings.clear()
 
 
+# ── Greenhouse ─────────────────────────────────────────────────────────────────
+
+GH_API_BASE = "https://boards-api.greenhouse.io/v1/boards"
+
+GH_TIME_WINDOWS = {
+    "1h":  timedelta(hours=1),
+    "6h":  timedelta(hours=6),
+    "12h": timedelta(hours=12),
+    "1d":  timedelta(days=1),
+    "5d":  timedelta(days=5),
+    "7d":  timedelta(days=7),
+    "15d": timedelta(days=15),
+    "30d": timedelta(days=30),
+}
+
+# Other Jobs uses the same windows plus "All time" (None = no date filter)
+OTHER_TIME_WINDOWS = {"All time": None, **GH_TIME_WINDOWS}
+
+LEVER_API_BASE = "https://api.lever.co/v0/postings"
+
+# Fixed list of 'other' source job boards (company_name, page_url)
+OTHER_SOURCES = [
+    ("Groq",     "https://jobs.gem.com/groq"),
+    ("Leena AI", "https://www.linkedin.com/company/leena-ai/jobs/"),
+]
+
+
+@st.cache_data
+def get_greenhouse_companies():
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT id, name, greenhouse_url FROM companies "
+            "WHERE greenhouse_url IS NOT NULL AND greenhouse_url != '' "
+            "ORDER BY name"
+        ).fetchall()
+
+
+@st.cache_data
+def get_lever_companies():
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT id, name, lever_url FROM companies "
+            "WHERE lever_url IS NOT NULL AND lever_url != '' "
+            "ORDER BY name"
+        ).fetchall()
+
+
+def _gh_slug_from_url(url):
+    """Extract the board slug from a boards.greenhouse.io URL."""
+    path = urlparse(url).path
+    return path.strip("/").split("/")[0]
+
+
+def fetch_greenhouse_jobs(slug):
+    """Fetch live job postings for *slug* from the Greenhouse public API."""
+    try:
+        req = urllib.request.urlopen(
+            f"{GH_API_BASE}/{slug}/jobs", timeout=10
+        )
+        import json as _json
+        data = _json.loads(req.read())
+        return data.get("jobs", [])
+    except Exception:
+        return []
+
+
+def _parse_gh_timestamp(ts_str):
+    """Parse an ISO-8601 timestamp string into a timezone-aware datetime, or None."""
+    if not ts_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def _is_day_level_only(dt):
+    """Return True when a timestamp carries no intra-day precision (midnight)."""
+    return dt.hour == 0 and dt.minute == 0 and dt.second == 0
+
+
+def filter_jobs_by_window(jobs, window):
+    """Return only jobs whose updated_at falls within *window* of now."""
+    now = datetime.now(tz=timezone.utc)
+    cutoff = now - window
+    is_sub_day = window < timedelta(days=1)
+    result = []
+    for job in jobs:
+        ts = _parse_gh_timestamp(job.get("updated_at") or "")
+        if ts is None:
+            continue
+        if is_sub_day and _is_day_level_only(ts):
+            continue
+        if ts >= cutoff:
+            result.append(job)
+    return result
+
+
+def _gh_job_key(greenhouse_job_id: str, company: str, title: str, location: str, url: str) -> str:
+    """Return the stable suppression key for a Greenhouse job.
+
+    Prefers the numeric greenhouse_job_id; falls back to a deterministic hash
+    of normalised company + title + location + url.
+    """
+    gid = (greenhouse_job_id or "").strip()
+    if gid:
+        return f"gh:{gid}"
+    parts = [
+        company.lower().strip(),
+        title.lower().strip(),
+        location.lower().strip(),
+        url.strip(),
+    ]
+    return "norm:" + "|".join(parts)
+
+
+def _gh_job_key_from_api(job: dict, company_name: str) -> str:
+    return _gh_job_key(
+        str(job.get("id") or ""),
+        company_name,
+        job.get("title") or "",
+        (job.get("location") or {}).get("name", ""),
+        job.get("absolute_url") or "",
+    )
+
+
+@st.cache_data
+def get_greenhouse_suppressed():
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT job_key, company, title, location, apply_url, greenhouse_job_id, suppressed_at "
+            "FROM suppressed_greenhouse_jobs ORDER BY suppressed_at DESC"
+        ).fetchall()
+
+
+def suppress_greenhouse_job(posting_id: int, job_key: str, company: str,
+                             title: str, location: str, apply_url: str,
+                             greenhouse_job_id: str):
+    """Add job to suppression list and delete it from job_postings."""
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO suppressed_greenhouse_jobs "
+            "(job_key, company, title, location, apply_url, greenhouse_job_id) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (job_key, company, title, location, apply_url, greenhouse_job_id),
+        )
+        conn.execute("DELETE FROM job_postings WHERE id = ?", (posting_id,))
+        conn.commit()
+    get_postings.clear()
+    get_greenhouse_suppressed.clear()
+
+
+def restore_greenhouse_job(job_key: str):
+    """Remove a job from the suppression list so it can reappear on next sync."""
+    with get_conn() as conn:
+        conn.execute(
+            "DELETE FROM suppressed_greenhouse_jobs WHERE job_key = ?", (job_key,)
+        )
+        conn.commit()
+    get_greenhouse_suppressed.clear()
+
+
+def _html_to_text(html: str) -> str:
+    """Convert an HTML string to plain text without external dependencies."""
+    if not html:
+        return ""
+    text = re.sub(r"<br\s*/?>", "\n", html, flags=re.IGNORECASE)
+    text = re.sub(r"</?(p|div|li|h[1-6]|blockquote|ul|ol|tr|td|th)[^>]*>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = (text
+            .replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&nbsp;", " ").replace("&#39;", "'").replace("&quot;", '"')
+            .replace("&apos;", "'"))
+    text = re.sub(r" +", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _extract_rich_fields(job: dict) -> dict:
+    """Extract rich metadata from a Greenhouse API job dict."""
+    gh_job_id    = str(job.get("id") or "")
+    role         = job.get("title") or ""
+    url          = job.get("absolute_url") or ""
+    location     = (job.get("location") or {}).get("name") or ""
+    updated_at   = job.get("updated_at") or ""
+    first_pub    = job.get("first_published") or job.get("first_published_at") or ""
+
+    departments  = job.get("departments") or []
+    department   = ", ".join(d.get("name", "") for d in departments if d.get("name"))
+
+    offices      = job.get("offices") or []
+    team         = ", ".join(o.get("name", "") for o in offices if o.get("name"))
+
+    employment_type = ""
+    workplace_type  = ""
+    for m in (job.get("metadata") or []):
+        mname  = (m.get("name") or "").lower()
+        mvalue = str(m.get("value") or "")
+        if "employment" in mname or "job type" in mname:
+            employment_type = mvalue
+        elif "workplace" in mname or "remote" in mname:
+            workplace_type  = mvalue
+
+    description_html = job.get("content") or ""
+    description_text = _html_to_text(description_html)
+    raw_json         = json.dumps(job)
+
+    return {
+        "gh_job_id":          gh_job_id,
+        "role":               role,
+        "url":                url,
+        "location":           location,
+        "updated_at":         updated_at,
+        "first_published_at": first_pub,
+        "department":         department,
+        "team":               team,
+        "employment_type":    employment_type,
+        "workplace_type":     workplace_type,
+        "description_html":   description_html,
+        "description_text":   description_text,
+        "raw_json":           raw_json,
+    }
+
+
+def _batch_sync_greenhouse(company_name, jobs):
+    """Upsert Greenhouse jobs into job_postings with rich metadata.
+
+    Deduplicates by greenhouse_job_id first, then URL.
+    Existing rows are updated in place (status and notes preserved).
+    Returns (inserted, updated_as_skipped).
+    """
+    inserted = 0
+    skipped = 0
+    today = date.today().isoformat()
+    with get_conn() as conn:
+        suppressed_keys = {
+            row[0] for row in conn.execute(
+                "SELECT job_key FROM suppressed_greenhouse_jobs"
+            )
+        }
+        for job in jobs:
+            url       = job.get("absolute_url") or ""
+            gh_job_id = str(job.get("id") or "")
+            if not url and not gh_job_id:
+                skipped += 1
+                continue
+            job_key = _gh_job_key_from_api(job, company_name)
+            if job_key in suppressed_keys:
+                skipped += 1
+                continue
+
+            fields = _extract_rich_fields(job)
+
+            # Prefer dedupe by greenhouse_job_id, fall back to URL
+            existing = None
+            if gh_job_id:
+                existing = conn.execute(
+                    "SELECT id FROM job_postings WHERE greenhouse_job_id = ? AND greenhouse_job_id != ''",
+                    (gh_job_id,),
+                ).fetchone()
+            if existing is None and url:
+                existing = conn.execute(
+                    "SELECT id FROM job_postings WHERE url = ?", (url,)
+                ).fetchone()
+
+            if existing:
+                # Update rich metadata; preserve status and user notes
+                conn.execute(
+                    """UPDATE job_postings SET
+                        role=?, url=?, location=?, updated_at=?, first_published_at=?,
+                        department=?, team=?, employment_type=?, workplace_type=?,
+                        description_html=?, description_text=?, raw_json=?,
+                        greenhouse_job_id=?
+                    WHERE id=?""",
+                    (
+                        fields["role"], fields["url"], fields["location"],
+                        fields["updated_at"], fields["first_published_at"],
+                        fields["department"], fields["team"],
+                        fields["employment_type"], fields["workplace_type"],
+                        fields["description_html"], fields["description_text"],
+                        fields["raw_json"], fields["gh_job_id"],
+                        existing[0],
+                    ),
+                )
+                skipped += 1
+            else:
+                conn.execute(
+                    """INSERT INTO job_postings (
+                        company, role, url, date_added, source, greenhouse_job_id,
+                        location, updated_at, first_published_at, department, team,
+                        employment_type, workplace_type,
+                        description_html, description_text, raw_json
+                    ) VALUES (?, ?, ?, ?, 'greenhouse', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        company_name, fields["role"], fields["url"], today,
+                        fields["gh_job_id"], fields["location"], fields["updated_at"],
+                        fields["first_published_at"], fields["department"], fields["team"],
+                        fields["employment_type"], fields["workplace_type"],
+                        fields["description_html"], fields["description_text"],
+                        fields["raw_json"],
+                    ),
+                )
+                inserted += 1
+        conn.commit()
+    if inserted:
+        get_postings.clear()
+    return inserted, skipped
+
+
+def backfill_greenhouse_job_details() -> int:
+    """Re-fetch rich metadata for existing greenhouse rows that are missing it.
+
+    Finds job_postings rows where source='greenhouse' and any of the rich fields
+    (greenhouse_job_id, location, description_text, raw_json, updated_at) are
+    empty.  Re-fetches all jobs from the corresponding Greenhouse board, matches
+    by greenhouse_job_id first then by URL, and updates in place.
+    Status and user notes are preserved.  Does not create new rows.
+    Returns the number of rows updated.
+    """
+    with get_conn() as conn:
+        stale_rows = conn.execute(
+            """SELECT id, company, url, greenhouse_job_id
+               FROM job_postings
+               WHERE source = 'greenhouse'
+                 AND (
+                     greenhouse_job_id IS NULL OR greenhouse_job_id = ''
+                     OR location       IS NULL OR location       = ''
+                     OR description_text IS NULL OR description_text = ''
+                     OR raw_json       IS NULL OR raw_json       = ''
+                     OR updated_at     IS NULL OR updated_at     = ''
+                 )"""
+        ).fetchall()
+        if not stale_rows:
+            return 0
+        company_gh_urls = {
+            name: gh_url
+            for name, gh_url in conn.execute(
+                "SELECT name, greenhouse_url FROM companies "
+                "WHERE greenhouse_url IS NOT NULL AND greenhouse_url != ''"
+            ).fetchall()
+        }
+
+    # Group stale rows by company
+    by_company: dict = {}
+    for row_id, company, url, gh_id in stale_rows:
+        by_company.setdefault(company, []).append((row_id, url, gh_id))
+
+    updated = 0
+    for company_name, row_list in by_company.items():
+        gh_url = company_gh_urls.get(company_name)
+        if not gh_url:
+            continue
+        try:
+            slug = _gh_slug_from_url(gh_url)
+            all_jobs = fetch_greenhouse_jobs(slug)
+        except Exception:
+            continue
+
+        jobs_by_id  = {str(j.get("id") or ""): j for j in all_jobs if j.get("id")}
+        jobs_by_url = {j.get("absolute_url", ""): j for j in all_jobs if j.get("absolute_url")}
+
+        with get_conn() as conn:
+            for row_id, url, gh_id in row_list:
+                live_job = None
+                if gh_id:
+                    live_job = jobs_by_id.get(gh_id)
+                if live_job is None and url:
+                    live_job = jobs_by_url.get(url)
+                if live_job is None:
+                    continue  # job no longer on board; leave row untouched
+
+                fields = _extract_rich_fields(live_job)
+                conn.execute(
+                    """UPDATE job_postings SET
+                        role=?, url=?, location=?, updated_at=?, first_published_at=?,
+                        department=?, team=?, employment_type=?, workplace_type=?,
+                        description_html=?, description_text=?, raw_json=?,
+                        greenhouse_job_id=?
+                    WHERE id=?""",
+                    (
+                        fields["role"], fields["url"], fields["location"],
+                        fields["updated_at"], fields["first_published_at"],
+                        fields["department"], fields["team"],
+                        fields["employment_type"], fields["workplace_type"],
+                        fields["description_html"], fields["description_text"],
+                        fields["raw_json"], fields["gh_job_id"],
+                        row_id,
+                    ),
+                )
+                updated += 1
+            conn.commit()
+
+    if updated:
+        get_postings.clear()
+    return updated
+
+
+def score_all_greenhouse_jobs() -> int:
+    """Re-score every job where source='greenhouse'. Returns count scored."""
+    config = load_scoring_config()
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, role, location, description_text, employment_type "
+            "FROM job_postings WHERE source = 'greenhouse'"
+        ).fetchall()
+        for row_id, role, location, desc_text, emp_type in rows:
+            result = score_job(
+                role or "", location or "",
+                desc_text or "", emp_type or "",
+                config,
+            )
+            conn.execute(
+                """UPDATE job_postings SET
+                    fit_score=?, fit_bucket=?, fit_reason=?,
+                    fit_breakdown_json=?, hard_reject_reason=?
+                WHERE id=?""",
+                (
+                    result["fit_score"],
+                    result["fit_bucket"],
+                    result["fit_reason"],
+                    json.dumps(result["fit_breakdown"]),
+                    result["hard_reject_reason"],
+                    row_id,
+                ),
+            )
+        conn.commit()
+    get_postings.clear()
+    return len(rows)
+
+
+def score_all_lever_jobs() -> int:
+    """Re-score every job where source='lever'. Returns count scored."""
+    config = load_scoring_config()
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, role, location, description_text, employment_type "
+            "FROM job_postings WHERE source = 'lever'"
+        ).fetchall()
+        for row_id, role, location, desc_text, emp_type in rows:
+            result = score_job(
+                role or "", location or "",
+                desc_text or "", emp_type or "",
+                config,
+            )
+            conn.execute(
+                """UPDATE job_postings SET
+                    fit_score=?, fit_bucket=?, fit_reason=?,
+                    fit_breakdown_json=?, hard_reject_reason=?
+                WHERE id=?""",
+                (
+                    result["fit_score"],
+                    result["fit_bucket"],
+                    result["fit_reason"],
+                    json.dumps(result["fit_breakdown"]),
+                    result["hard_reject_reason"],
+                    row_id,
+                ),
+            )
+        conn.commit()
+    get_postings.clear()
+    return len(rows)
+
+
+def _fetch_gh_jobs_for_ui() -> list:
+    """Return all greenhouse job_postings rows including score + apply columns.
+
+    Not cached — called directly from render_greenhouse_tab so Streamlit
+    always gets fresh data after a rerun.
+    Returns tuples:
+      (id, company, role, url, date_added, status, location,
+       fit_score, fit_bucket, fit_reason, greenhouse_job_id,
+       apply_status, apply_error, apply_screenshot)
+    """
+    with get_conn() as conn:
+        return conn.execute(
+            """SELECT id, company, role, url, date_added, status, location,
+                      fit_score, fit_bucket, fit_reason, greenhouse_job_id,
+                      apply_status, apply_error, apply_screenshot
+               FROM job_postings
+               WHERE source = 'greenhouse'
+               ORDER BY
+                 CASE WHEN fit_bucket = 'approved_auto_apply' THEN 0
+                      WHEN fit_bucket = 'review' THEN 1
+                      ELSE 2 END,
+                 fit_score DESC NULLS LAST,
+                 date_added DESC"""
+        ).fetchall()
+
+
+def _score_badge(fit_score, fit_bucket) -> str:
+    """Render a colored pill showing the numeric fit_score."""
+    bg, fg = score_to_color(fit_score)
+    display = str(fit_score) if fit_score is not None else "—"
+    return (
+        f'<span style="display:inline-block;padding:2px 8px;border-radius:12px;'
+        f'background:{bg};color:{fg};font-size:0.78rem;font-weight:700;'
+        f'letter-spacing:0.02em">{display}</span>'
+    )
+
+
+def _save_apply_result(posting_id: int, status: str, result, error, via_bot: bool,
+                       screenshot: str | None = None):
+    """Persist an apply attempt outcome to job_postings."""
+    now = datetime.now(timezone.utc).isoformat()
+    with get_conn() as conn:
+        conn.execute(
+            """UPDATE job_postings SET
+                apply_status=?, apply_attempted_at=?, apply_result=?, apply_error=?,
+                applied_via_bot=?, apply_screenshot=?
+               WHERE id=?""",
+            (status, now, result, error, 1 if via_bot else 0, screenshot, posting_id),
+        )
+        conn.commit()
+
+
+def _trigger_auto_apply(pid: int, url: str, company: str):
+    """Run greenhouse_apply.apply_to_job and persist the result."""
+    try:
+        from greenhouse_apply import apply_to_job
+    except ImportError:
+        _save_apply_result(pid, "failed", None, "greenhouse_apply module not found", True)
+        return
+
+    with st.spinner("Submitting application via bot…"):
+        res = apply_to_job(url)
+
+    if res["status"] == "submitted":
+        mark_posting_applied(pid, company)
+        _save_apply_result(pid, "submitted", res.get("result"), None, True, res.get("screenshot"))
+    else:
+        _save_apply_result(pid, res["status"], res.get("result"), res.get("error"), True, res.get("screenshot"))
+
+
+def _render_apply_col(col, pid: int, url: str, fit_bucket: str,
+                      apply_status: str, apply_error: str | None,
+                      apply_screenshot: str | None = None):
+    """Render auto-apply controls in the Apply column for a greenhouse row."""
+    apply_status = apply_status or "not_started"
+    if fit_bucket != "approved_auto_apply":
+        return  # non-auto-apply rows: ✓ column handles manual marking
+
+    if apply_status == "not_started":
+        if col.button("🤖 Auto Apply", key=f"gh_aa_{pid}", use_container_width=True):
+            _trigger_auto_apply(pid, url, st.session_state.get(f"_gh_co_{pid}", ""))
+            st.rerun()
+
+    elif apply_status in ("failed", "in_progress"):
+        col.markdown(
+            '<span style="color:#ef4444;font-size:0.75rem;font-weight:600">❌ Failed</span>',
+            unsafe_allow_html=True,
+        )
+        if col.button("Retry", key=f"gh_retry_{pid}"):
+            _trigger_auto_apply(pid, url, st.session_state.get(f"_gh_co_{pid}", ""))
+            st.rerun()
+        if url:
+            col.markdown(
+                f'<a href="{url}" target="_blank" style="font-size:0.75rem">↗ Apply Manually</a>',
+                unsafe_allow_html=True,
+            )
+        if apply_error and col.button("View Error", key=f"gh_err_btn_{pid}"):
+            st.session_state[f"gh_err_{pid}"] = True
+            st.rerun()
+        if apply_screenshot and os.path.exists(apply_screenshot) and col.button("📸", key=f"gh_ss_btn_{pid}", help="View screenshot"):
+            st.session_state[f"gh_ss_{pid}"] = True
+            st.rerun()
+
+    elif apply_status == "needs_review":
+        col.markdown(
+            '<span style="color:#f59e0b;font-size:0.75rem;font-weight:600">⚠️ Needs Review</span>',
+            unsafe_allow_html=True,
+        )
+        if url:
+            col.markdown(
+                f'<a href="{url}" target="_blank" style="font-size:0.75rem">↗ Apply Manually</a>',
+                unsafe_allow_html=True,
+            )
+        if apply_error and col.button("View Error", key=f"gh_err_btn_{pid}"):
+            st.session_state[f"gh_err_{pid}"] = True
+            st.rerun()
+        if apply_screenshot and os.path.exists(apply_screenshot) and col.button("📸", key=f"gh_ss_btn_{pid}", help="View screenshot"):
+            st.session_state[f"gh_ss_{pid}"] = True
+            st.rerun()
+
+
+def render_greenhouse_tab():
+    companies = get_greenhouse_companies()
+
+    # ── Auto-score any existing jobs that haven't been scored yet ──────────────
+    with get_conn() as _conn:
+        _unscored = _conn.execute(
+            "SELECT COUNT(*) FROM job_postings "
+            "WHERE source = 'greenhouse' AND fit_score IS NULL"
+        ).fetchone()[0]
+    if _unscored:
+        score_all_greenhouse_jobs()
+
+    # ── Scoring settings ───────────────────────────────────────────────────────
+    with st.expander("⚙️ Scoring Settings", expanded=False):
+        cfg = load_scoring_config()
+        sc1, sc2 = st.columns(2)
+        auto_thresh   = sc1.number_input(
+            "Auto-apply threshold (score ≥)",
+            min_value=0, max_value=100,
+            value=int(cfg["thresholds"]["auto_apply"]),
+            step=1,
+            key="gh_auto_apply_threshold",
+        )
+        review_thresh = sc2.number_input(
+            "Review threshold (score ≥)",
+            min_value=0, max_value=100,
+            value=int(cfg["thresholds"]["review"]),
+            step=1,
+            key="gh_review_threshold",
+        )
+        if st.button("💾 Save & Re-score All", key="gh_rescore_btn"):
+            cfg["thresholds"]["auto_apply"] = auto_thresh
+            cfg["thresholds"]["review"]     = review_thresh
+            save_scoring_config(cfg)
+            scored = score_all_greenhouse_jobs()
+            st.success(f"Thresholds saved · {scored} jobs re-scored")
+            st.rerun()
+
+    st.markdown("---")
+
+    # ── Sync controls ──────────────────────────────────────────────────────────
+    st.subheader("Greenhouse Sync")
+    c1, c2 = st.columns([1, 3])
+    window_key = c1.selectbox("Time window", list(GH_TIME_WINDOWS.keys()), index=3)
+    if c2.button("🔄 Sync Greenhouse Jobs", type="primary"):
+        window = GH_TIME_WINDOWS[window_key]
+        total_inserted = 0
+        total_skipped = 0
+        errors = 0
+        progress = st.progress(0)
+        n = len(companies)
+        for i, (_, name, gh_url) in enumerate(companies):
+            try:
+                slug = _gh_slug_from_url(gh_url)
+                all_jobs = fetch_greenhouse_jobs(slug)
+                filtered = filter_jobs_by_window(all_jobs, window)
+                ins, skp = _batch_sync_greenhouse(name, filtered)
+                total_inserted += ins
+                total_skipped += skp
+            except Exception:
+                errors += 1
+            progress.progress((i + 1) / max(n, 1))
+        backfilled = backfill_greenhouse_job_details()
+        scored = score_all_greenhouse_jobs()
+        st.success(
+            f"{total_inserted} new · {total_skipped} already saved · "
+            f"{backfilled} backfilled · {scored} scored · {errors} errors"
+        )
+        st.rerun()
+
+    st.markdown("---")
+
+    # ── Synced jobs list ───────────────────────────────────────────────────────
+    # tuple: (id, company, role, url, date_added, status, location,
+    #          fit_score, fit_bucket, fit_reason, greenhouse_job_id)
+    gh_postings = _fetch_gh_jobs_for_ui()
+    active_gh = [p for p in gh_postings if p[5] not in ("Applied", "Rejected")]
+    done_gh   = [p for p in gh_postings if p[5] in ("Applied", "Rejected")]
+
+    # Split active jobs: scores < 40 go into hidden section
+    _LOW_SCORE_THRESHOLD = 40
+    visible_gh = [p for p in active_gh if p[7] is None or p[7] >= _LOW_SCORE_THRESHOLD]
+    hidden_gh  = [p for p in active_gh if p[7] is not None and p[7] < _LOW_SCORE_THRESHOLD]
+
+    GH_COLS = [1.3, 1.9, 0.8, 1.0, 1.0, 0.55, 1.3, 1.7, 0.5, 0.55, 0.5]
+    GH_HDR  = ["Company", "Role", "Added", "Status", "Location", "Score", "Reason", "Apply", "✓", "✗", "👁"]
+
+    if active_gh:
+        st.subheader(f"Open Jobs ({len(visible_gh)})")
+        hcols = st.columns(GH_COLS)
+        for h, label in zip(hcols, GH_HDR):
+            h.markdown(f"**{label}**")
+        st.markdown('<hr style="border:none;border-top:1px solid #e5e7eb;margin:2px 0 4px">', unsafe_allow_html=True)
+        for pid, company, role, url, date_added, status, location, fit_score, fit_bucket, fit_reason, gh_job_id, apply_status, apply_error, apply_screenshot in visible_gh:
+            # Store company name in session state so _render_apply_col can use it
+            st.session_state[f"_gh_co_{pid}"] = company
+            # Show apply error inline if requested
+            if st.session_state.get(f"gh_err_{pid}"):
+                with st.expander(f"Apply error — {role} @ {company}", expanded=True):
+                    st.code(apply_error or "No details", language=None)
+                    if st.button("Close", key=f"gh_err_close_{pid}"):
+                        del st.session_state[f"gh_err_{pid}"]
+                        st.rerun()
+            # Show screenshot inline if requested
+            if st.session_state.get(f"gh_ss_{pid}"):
+                with st.expander(f"Screenshot — {role} @ {company}", expanded=True):
+                    if apply_screenshot and os.path.exists(apply_screenshot):
+                        st.image(apply_screenshot, use_container_width=True)
+                    else:
+                        st.caption("Screenshot file not found.")
+                    if st.button("Close", key=f"gh_ss_close_{pid}"):
+                        del st.session_state[f"gh_ss_{pid}"]
+                        st.rerun()
+            cols = st.columns(GH_COLS)
+            cols[0].markdown(f"[{company}]({url})" if url else company)
+            cols[1].write(role)
+            cols[2].write(date_added)
+            _, bg, fg = STATUS_STYLE.get(status, ("bg", "#f3f4f6", "#6b7280"))
+            cols[3].markdown(
+                f'<span style="background:{bg};color:{fg};padding:2px 7px;border-radius:4px;font-size:0.8rem">{status}</span>',
+                unsafe_allow_html=True,
+            )
+            cols[4].write(location or "—")
+            cols[5].markdown(_score_badge(fit_score, fit_bucket), unsafe_allow_html=True)
+            cols[6].markdown(
+                f'<span style="font-size:0.75rem;color:#6b7280">{fit_reason or "—"}</span>',
+                unsafe_allow_html=True,
+            )
+            _render_apply_col(cols[7], pid, url or "", fit_bucket, apply_status, apply_error, apply_screenshot)
+            if cols[8].button("✓", key=f"gh_app_{pid}", help="Mark Applied", type="primary"):
+                mark_posting_applied(pid, company)
+                if fit_bucket == "approved_auto_apply":
+                    _save_apply_result(pid, "manual", "Manually marked as applied", None, False)
+                st.rerun()
+            if cols[9].button("✗", key=f"gh_rej_{pid}", help="Mark Rejected"):
+                update_posting_status(pid, "Rejected")
+                st.rerun()
+            if cols[10].button("👁", key=f"gh_hide_{pid}", help="Hide — won't reappear on sync"):
+                job_key = _gh_job_key(gh_job_id, company, role, location or "", url or "")
+                suppress_greenhouse_job(pid, job_key, company, role, location or "", url or "", gh_job_id or "")
+                st.rerun()
+    if hidden_gh:
+        with st.expander(f"Hidden — low score < {_LOW_SCORE_THRESHOLD} ({len(hidden_gh)})", expanded=False):
+            hcols2 = st.columns(GH_COLS)
+            for h, label in zip(hcols2, GH_HDR):
+                h.markdown(f"**{label}**")
+            st.markdown('<hr style="border:none;border-top:1px solid #e5e7eb;margin:2px 0 4px">', unsafe_allow_html=True)
+            for pid, company, role, url, date_added, status, location, fit_score, fit_bucket, fit_reason, gh_job_id, apply_status, apply_error, apply_screenshot in hidden_gh:
+                st.session_state[f"_gh_co_{pid}"] = company
+                cols = st.columns(GH_COLS)
+                cols[0].markdown(f"[{company}]({url})" if url else company)
+                cols[1].write(role)
+                cols[2].write(date_added)
+                _, bg, fg = STATUS_STYLE.get(status, ("bg", "#f3f4f6", "#6b7280"))
+                cols[3].markdown(
+                    f'<span style="background:{bg};color:{fg};padding:2px 7px;border-radius:4px;font-size:0.8rem">{status}</span>',
+                    unsafe_allow_html=True,
+                )
+                cols[4].write(location or "—")
+                cols[5].markdown(_score_badge(fit_score, fit_bucket), unsafe_allow_html=True)
+                cols[6].markdown(
+                    f'<span style="font-size:0.75rem;color:#6b7280">{fit_reason or "—"}</span>',
+                    unsafe_allow_html=True,
+                )
+                _render_apply_col(cols[7], pid, url or "", fit_bucket, apply_status, apply_error, apply_screenshot)
+                if cols[8].button("✓", key=f"gh_app_{pid}", help="Mark Applied", type="primary"):
+                    mark_posting_applied(pid, company)
+                    st.rerun()
+                if cols[9].button("✗", key=f"gh_rej_{pid}", help="Mark Rejected"):
+                    update_posting_status(pid, "Rejected")
+                    st.rerun()
+                if cols[10].button("👁", key=f"gh_hide_{pid}", help="Hide — won't reappear on sync"):
+                    job_key = _gh_job_key(gh_job_id, company, role, location or "", url or "")
+                    suppress_greenhouse_job(pid, job_key, company, role, location or "", url or "", gh_job_id or "")
+                    st.rerun()
+
+    if not active_gh and not done_gh:
+        st.info("No open Greenhouse jobs. Set a time window and click Sync.")
+
+    if done_gh:
+        with st.expander(f"Applied / Rejected ({len(done_gh)})", expanded=False):
+            for pid, company, role, url, date_added, status, location, fit_score, fit_bucket, fit_reason, gh_job_id, apply_status, apply_error, apply_screenshot in done_gh:
+                _, bg, fg = STATUS_STYLE.get(status, ("bg", "#f3f4f6", "#6b7280"))
+                status_badge = f'<span style="background:{bg};color:{fg};padding:1px 6px;border-radius:4px;font-size:0.78rem">{status}</span>'
+                score_html   = _score_badge(fit_score, fit_bucket)
+                link = f" [↗]({url})" if url else ""
+                st.markdown(
+                    f"**{company}** — {role}{link} &nbsp; {status_badge} &nbsp; {score_html}",
+                    unsafe_allow_html=True,
+                )
+
+    st.markdown("---")
+
+    # ── Hidden jobs ────────────────────────────────────────────────────────────
+    suppressed = get_greenhouse_suppressed()
+    with st.expander(f"Hidden Jobs ({len(suppressed)})", expanded=False):
+        if suppressed:
+            for job_key, company, title, location, apply_url, gh_id, sup_at in suppressed:
+                c1, c2 = st.columns([5, 1])
+                link = f" [↗]({apply_url})" if apply_url else ""
+                c1.markdown(f"**{company}** — {title} · _{location}_{link}  \n"
+                            f'<span style="font-size:0.75rem;color:#9ca3af">hidden {sup_at[:10]}</span>',
+                            unsafe_allow_html=True)
+                if c2.button("Restore", key=f"gh_restore_{job_key}", help="Remove from hidden list"):
+                    restore_greenhouse_job(job_key)
+                    st.rerun()
+        else:
+            st.caption("No hidden jobs.")
+
+    st.markdown("---")
+
+    # ── Boards panel ───────────────────────────────────────────────────────────
+    st.subheader(f"Greenhouse Boards ({len(companies)} enrolled)")
+    if companies:
+        cols_per_row = 3
+        for row_start in range(0, len(companies), cols_per_row):
+            row = companies[row_start:row_start + cols_per_row]
+            rcols = st.columns(cols_per_row)
+            for col, (_, name, gh_url) in zip(rcols, row):
+                col.markdown(f"**{name}** [↗]({gh_url})")
+    else:
+        st.info("No companies with a Greenhouse URL yet. Run the enricher script first.")
+
+
+# ── Lever ──────────────────────────────────────────────────────────────────────
+
+def _lever_slug_from_url(url: str) -> str:
+    """Extract the board slug from a jobs.lever.co URL."""
+    path = urlparse(url).path
+    return path.strip("/").split("/")[0]
+
+
+def _lever_ts_to_iso(ms) -> str:
+    """Convert a Lever millisecond epoch timestamp to an ISO-8601 string."""
+    if not ms:
+        return ""
+    try:
+        return datetime.fromtimestamp(int(ms) / 1000, tz=timezone.utc).isoformat()
+    except Exception:
+        return ""
+
+
+def fetch_lever_jobs(slug: str) -> list:
+    """Fetch live job postings for *slug* from the Lever public API.
+
+    Normalizes Lever's camelCase timestamps into the ``updated_at`` key
+    (ISO string) so that ``filter_jobs_by_window`` works without modification.
+    """
+    try:
+        req = urllib.request.urlopen(
+            f"{LEVER_API_BASE}/{slug}?mode=json", timeout=10
+        )
+        data = json.loads(req.read())
+        if not isinstance(data, list):
+            return []
+        for job in data:
+            updated_ms = job.get("updatedAt") or job.get("createdAt")
+            if updated_ms:
+                job["updated_at"] = _lever_ts_to_iso(updated_ms)
+        return data
+    except Exception:
+        return []
+
+
+def _extract_lever_rich_fields(job: dict) -> dict:
+    """Extract rich metadata from a Lever API job dict."""
+    cats         = job.get("categories") or {}
+    role         = job.get("text") or ""
+    url          = job.get("hostedUrl") or ""
+    location     = cats.get("location") or ""
+    department   = cats.get("department") or ""
+    team         = cats.get("team") or ""
+    employment_type = cats.get("commitment") or ""
+    workplace_type  = job.get("workplaceType") or ""
+
+    updated_ms   = job.get("updatedAt") or job.get("createdAt")
+    created_ms   = job.get("createdAt")
+    updated_at   = _lever_ts_to_iso(updated_ms)
+    first_pub    = _lever_ts_to_iso(created_ms)
+
+    description_html = job.get("description") or ""
+    description_text = job.get("descriptionPlain") or _html_to_text(description_html)
+    raw_json         = json.dumps(job)
+
+    return {
+        "role":               role,
+        "url":                url,
+        "location":           location,
+        "updated_at":         updated_at,
+        "first_published_at": first_pub,
+        "department":         department,
+        "team":               team,
+        "employment_type":    employment_type,
+        "workplace_type":     workplace_type,
+        "description_html":   description_html,
+        "description_text":   description_text,
+        "raw_json":           raw_json,
+    }
+
+
+def _batch_sync_lever(company_name: str, jobs: list) -> tuple[int, int]:
+    """Upsert Lever jobs into job_postings with rich metadata.
+
+    Deduplicates by URL (Lever hosted URLs include the job UUID).
+    Existing rows are updated in place (status and notes preserved).
+    Returns (inserted, skipped).
+    """
+    inserted = 0
+    skipped  = 0
+    today    = date.today().isoformat()
+    with get_conn() as conn:
+        for job in jobs:
+            url = job.get("hostedUrl") or ""
+            if not url:
+                skipped += 1
+                continue
+
+            fields = _extract_lever_rich_fields(job)
+
+            existing = conn.execute(
+                "SELECT id FROM job_postings WHERE url = ?", (url,)
+            ).fetchone()
+
+            if existing:
+                conn.execute(
+                    """UPDATE job_postings SET
+                        role=?, location=?, updated_at=?, first_published_at=?,
+                        department=?, team=?, employment_type=?, workplace_type=?,
+                        description_html=?, description_text=?, raw_json=?
+                    WHERE id=?""",
+                    (
+                        fields["role"], fields["location"],
+                        fields["updated_at"], fields["first_published_at"],
+                        fields["department"], fields["team"],
+                        fields["employment_type"], fields["workplace_type"],
+                        fields["description_html"], fields["description_text"],
+                        fields["raw_json"],
+                        existing[0],
+                    ),
+                )
+                skipped += 1
+            else:
+                conn.execute(
+                    """INSERT INTO job_postings (
+                        company, role, url, date_added, source,
+                        location, updated_at, first_published_at, department, team,
+                        employment_type, workplace_type,
+                        description_html, description_text, raw_json
+                    ) VALUES (?, ?, ?, ?, 'lever', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        company_name, fields["role"], fields["url"], today,
+                        fields["location"], fields["updated_at"],
+                        fields["first_published_at"], fields["department"], fields["team"],
+                        fields["employment_type"], fields["workplace_type"],
+                        fields["description_html"], fields["description_text"],
+                        fields["raw_json"],
+                    ),
+                )
+                inserted += 1
+        conn.commit()
+    if inserted:
+        get_postings.clear()
+    return inserted, skipped
+
+
+def _fetch_lever_jobs_for_ui() -> list:
+    """Return all lever job_postings rows including score columns.
+
+    Not cached — called directly from render_lever_tab.
+    Returns tuples:
+      (id, company, role, url, date_added, status, location,
+       fit_score, fit_bucket, fit_reason)
+    """
+    with get_conn() as conn:
+        return conn.execute(
+            """SELECT id, company, role, url, date_added, status, location,
+                      fit_score, fit_bucket, fit_reason
+               FROM job_postings
+               WHERE source = 'lever'
+               ORDER BY
+                 CASE WHEN fit_bucket = 'approved_auto_apply' THEN 0
+                      WHEN fit_bucket = 'review' THEN 1
+                      ELSE 2 END,
+                 fit_score DESC NULLS LAST,
+                 date_added DESC"""
+        ).fetchall()
+
+
+def render_lever_tab():
+    companies = get_lever_companies()
+
+    # ── Auto-score any existing jobs that haven't been scored yet ──────────────
+    with get_conn() as _conn:
+        _unscored = _conn.execute(
+            "SELECT COUNT(*) FROM job_postings "
+            "WHERE source = 'lever' AND fit_score IS NULL"
+        ).fetchone()[0]
+    if _unscored:
+        score_all_lever_jobs()
+
+    # ── Scoring settings ───────────────────────────────────────────────────────
+    with st.expander("⚙️ Scoring Settings", expanded=False):
+        cfg = load_scoring_config()
+        sc1, sc2 = st.columns(2)
+        auto_thresh   = sc1.number_input(
+            "Auto-apply threshold (score ≥)",
+            min_value=0, max_value=100,
+            value=int(cfg["thresholds"]["auto_apply"]),
+            step=1,
+            key="lv_auto_apply_threshold",
+        )
+        review_thresh = sc2.number_input(
+            "Review threshold (score ≥)",
+            min_value=0, max_value=100,
+            value=int(cfg["thresholds"]["review"]),
+            step=1,
+            key="lv_review_threshold",
+        )
+        if st.button("💾 Save & Re-score All", key="lv_rescore_btn"):
+            cfg["thresholds"]["auto_apply"] = auto_thresh
+            cfg["thresholds"]["review"]     = review_thresh
+            save_scoring_config(cfg)
+            scored = score_all_lever_jobs()
+            st.success(f"Thresholds saved · {scored} jobs re-scored")
+            st.rerun()
+
+    st.markdown("---")
+
+    # ── Sync controls ──────────────────────────────────────────────────────────
+    st.subheader("Lever Sync")
+    c1, c2 = st.columns([1, 3])
+    window_key = c1.selectbox("Time window", list(GH_TIME_WINDOWS.keys()), index=3,
+                              key="lv_time_window")
+    if c2.button("🔄 Sync Lever Jobs", type="primary"):
+        window = GH_TIME_WINDOWS[window_key]
+        total_inserted = 0
+        total_skipped  = 0
+        errors = 0
+        progress = st.progress(0)
+        n = len(companies)
+        for i, (_, name, lv_url) in enumerate(companies):
+            try:
+                slug     = _lever_slug_from_url(lv_url)
+                all_jobs = fetch_lever_jobs(slug)
+                filtered = filter_jobs_by_window(all_jobs, window)
+                ins, skp = _batch_sync_lever(name, filtered)
+                total_inserted += ins
+                total_skipped  += skp
+            except Exception:
+                errors += 1
+            progress.progress((i + 1) / max(n, 1))
+        scored = score_all_lever_jobs()
+        st.success(
+            f"{total_inserted} new · {total_skipped} already saved · "
+            f"{scored} scored · {errors} errors"
+        )
+        st.rerun()
+
+    st.markdown("---")
+
+    # ── Synced jobs list ───────────────────────────────────────────────────────
+    lv_postings = _fetch_lever_jobs_for_ui()
+    active_lv = [p for p in lv_postings if p[5] not in ("Applied", "Rejected")]
+    done_lv   = [p for p in lv_postings if p[5] in ("Applied", "Rejected")]
+
+    LV_COLS = [1.3, 1.9, 0.8, 1.0, 1.0, 0.55, 2.0, 0.5, 0.55]
+    LV_HDR  = ["Company", "Role", "Added", "Status", "Location", "Score", "Reason", "✓", "✗"]
+
+    if active_lv:
+        st.subheader(f"Open Jobs ({len(active_lv)})")
+        hcols = st.columns(LV_COLS)
+        for h, label in zip(hcols, LV_HDR):
+            h.markdown(f"**{label}**")
+        st.markdown('<hr style="border:none;border-top:1px solid #e5e7eb;margin:2px 0 4px">', unsafe_allow_html=True)
+        for pid, company, role, url, date_added, status, location, fit_score, fit_bucket, fit_reason in active_lv:
+            cols = st.columns(LV_COLS)
+            cols[0].markdown(f"[{company}]({url})" if url else company)
+            cols[1].write(role)
+            cols[2].write(date_added)
+            _, bg, fg = STATUS_STYLE.get(status, ("bg", "#f3f4f6", "#6b7280"))
+            cols[3].markdown(
+                f'<span style="background:{bg};color:{fg};padding:2px 7px;border-radius:4px;font-size:0.8rem">{status}</span>',
+                unsafe_allow_html=True,
+            )
+            cols[4].write(location or "—")
+            cols[5].markdown(_score_badge(fit_score, fit_bucket), unsafe_allow_html=True)
+            cols[6].markdown(
+                f'<span style="font-size:0.75rem;color:#6b7280">{fit_reason or "—"}</span>',
+                unsafe_allow_html=True,
+            )
+            if cols[7].button("✓", key=f"lv_app_{pid}", help="Mark Applied", type="primary"):
+                update_posting_status(pid, "Applied")
+                st.rerun()
+            if cols[8].button("✗", key=f"lv_rej_{pid}", help="Mark Rejected"):
+                update_posting_status(pid, "Rejected")
+                st.rerun()
+    elif not done_lv:
+        st.info("No open Lever jobs. Set a time window and click Sync.")
+
+    if done_lv:
+        with st.expander(f"Applied / Rejected ({len(done_lv)})", expanded=False):
+            for pid, company, role, url, date_added, status, location, fit_score, fit_bucket, fit_reason in done_lv:
+                _, bg, fg = STATUS_STYLE.get(status, ("bg", "#f3f4f6", "#6b7280"))
+                status_badge = f'<span style="background:{bg};color:{fg};padding:1px 6px;border-radius:4px;font-size:0.78rem">{status}</span>'
+                score_html   = _score_badge(fit_score, fit_bucket)
+                link = f" [↗]({url})" if url else ""
+                st.markdown(
+                    f"**{company}** — {role}{link} &nbsp; {status_badge} &nbsp; {score_html}",
+                    unsafe_allow_html=True,
+                )
+
+    st.markdown("---")
+
+    # ── Boards panel ───────────────────────────────────────────────────────────
+    st.subheader(f"Lever Boards ({len(companies)} enrolled)")
+    if companies:
+        cols_per_row = 3
+        for row_start in range(0, len(companies), cols_per_row):
+            row = companies[row_start:row_start + cols_per_row]
+            rcols = st.columns(cols_per_row)
+            for col, (_, name, lv_url) in zip(rcols, row):
+                col.markdown(f"**{name}** [↗]({lv_url})")
+    else:
+        st.info("No companies with a Lever URL yet. Run the enricher script first.")
+
+
+# ── Other Jobs helpers ────────────────────────────────────────────────────────
+
+def _fetch_url_bytes(url: str, timeout: int = 10) -> bytes:
+    """Fetch *url* and return raw bytes; returns b'' on any error."""
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; JobTracker/1.0)"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except Exception:
+        return b""
+
+
+def _parse_gem_page(html: str) -> list:
+    """Parse a Gem job board page (jobs.gem.com/<company>).
+
+    Extracts jobs from the Next.js __NEXT_DATA__ script tag.
+    Returns a list of normalized job dicts.
+    """
+    m = re.search(r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.DOTALL)
+    if not m:
+        return []
+    try:
+        data = json.loads(m.group(1))
+    except Exception:
+        return []
+    page_props = data.get("props", {}).get("pageProps", {})
+    raw_jobs = (page_props.get("jobs")
+                or page_props.get("postings")
+                or page_props.get("positions")
+                or [])
+    if not raw_jobs and isinstance(page_props, dict):
+        # Fallback: scan pageProps values for a list of dicts with a title/name key
+        for val in page_props.values():
+            if (isinstance(val, list) and val
+                    and isinstance(val[0], dict)
+                    and ("title" in val[0] or "name" in val[0])):
+                raw_jobs = val
+                break
+    return [_normalize_gem_job(j) for j in raw_jobs if isinstance(j, dict)]
+
+
+def _normalize_gem_job(job: dict) -> dict:
+    """Normalize a raw Gem board job dict."""
+    title = job.get("title") or job.get("name") or ""
+    url   = (job.get("applyUrl") or job.get("url")
+             or job.get("externalUrl") or job.get("hostedUrl") or "")
+    loc   = job.get("location") or ""
+    if isinstance(loc, dict):
+        loc = loc.get("name") or loc.get("city") or ""
+    elif isinstance(loc, list) and loc:
+        first = loc[0]
+        loc = first.get("name") if isinstance(first, dict) else str(first)
+    department = job.get("department") or job.get("team") or ""
+    if isinstance(department, dict):
+        department = department.get("name") or ""
+    description_html = job.get("description") or job.get("content") or ""
+    updated_at  = str(job.get("updatedAt") or job.get("updated_at") or "")
+    first_pub   = str(job.get("createdAt") or job.get("created_at") or "")
+    return {
+        "role":               str(title),
+        "url":                str(url),
+        "location":           str(loc),
+        "department":         str(department),
+        "description_html":   str(description_html),
+        "description_text":   _html_to_text(str(description_html)),
+        "updated_at":         updated_at,
+        "first_published_at": first_pub,
+        "raw_json":           json.dumps(job),
+    }
+
+
+def _deep_find_jobs_list(obj, _depth: int = 0):
+    """Recursively find a list of job-like dicts under common key names."""
+    if _depth > 8 or not isinstance(obj, dict):
+        return None
+    for key in ("jobs", "positions", "openings", "postings", "careers"):
+        val = obj.get(key)
+        if isinstance(val, list) and val and isinstance(val[0], dict):
+            return val
+    for v in obj.values():
+        if isinstance(v, dict):
+            found = _deep_find_jobs_list(v, _depth + 1)
+            if found:
+                return found
+    return None
+
+
+def _normalize_jsonld_job(job: dict) -> dict:
+    """Normalize a JSON-LD JobPosting dict."""
+    title    = job.get("title") or ""
+    url      = job.get("url") or ""
+    location = ""
+    job_loc  = job.get("jobLocation")
+    if isinstance(job_loc, dict):
+        addr     = job_loc.get("address") or {}
+        location = addr.get("addressLocality") or job_loc.get("name") or ""
+    elif isinstance(job_loc, list) and job_loc:
+        first    = job_loc[0]
+        if isinstance(first, dict):
+            addr     = first.get("address") or {}
+            location = addr.get("addressLocality") or first.get("name") or ""
+    desc_html = job.get("description") or ""
+    return {
+        "role":               str(title),
+        "url":                str(url),
+        "location":           str(location),
+        "department":         "",
+        "description_html":   desc_html,
+        "description_text":   _html_to_text(desc_html),
+        "updated_at":         str(job.get("dateModified") or ""),
+        "first_published_at": str(job.get("datePosted") or ""),
+        "raw_json":           json.dumps(job),
+    }
+
+
+def _parse_leena_page(html: str) -> list:
+    """Parse the Leena AI careers page.
+
+    Tries __NEXT_DATA__ first, then JSON-LD JobPosting structured data.
+    Returns a list of normalized job dicts.
+    """
+    # Strategy 1: Next.js __NEXT_DATA__
+    m = re.search(r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.DOTALL)
+    if m:
+        try:
+            data = json.loads(m.group(1))
+            raw  = _deep_find_jobs_list(data)
+            if raw:
+                return [_normalize_leena_job(j) for j in raw if isinstance(j, dict)]
+        except Exception:
+            pass
+    # Strategy 2: JSON-LD JobPosting entries
+    results = []
+    for ld_m in re.finditer(
+        r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>', html, re.DOTALL
+    ):
+        try:
+            obj   = json.loads(ld_m.group(1))
+            items = obj if isinstance(obj, list) else [obj]
+            for item in items:
+                if isinstance(item, dict) and item.get("@type") == "JobPosting":
+                    results.append(_normalize_jsonld_job(item))
+        except Exception:
+            pass
+    return results
+
+
+def _normalize_leena_job(job: dict) -> dict:
+    """Normalize a raw job dict from the Leena AI page."""
+    title = job.get("title") or job.get("name") or job.get("role") or ""
+    url   = (job.get("url") or job.get("applyUrl") or job.get("apply_url")
+             or job.get("link") or job.get("externalUrl") or "")
+    loc   = job.get("location") or ""
+    if isinstance(loc, dict):
+        loc = loc.get("name") or ""
+    department = job.get("department") or job.get("team") or ""
+    desc_html  = job.get("description") or job.get("content") or ""
+    updated_at = str(job.get("updatedAt") or job.get("updated_at") or "")
+    first_pub  = str(job.get("createdAt") or job.get("created_at") or "")
+    return {
+        "role":               str(title),
+        "url":                str(url),
+        "location":           str(loc),
+        "department":         str(department),
+        "description_html":   str(desc_html),
+        "description_text":   _html_to_text(str(desc_html)),
+        "updated_at":         updated_at,
+        "first_published_at": first_pub,
+        "raw_json":           json.dumps(job),
+    }
+
+
+def _parse_linkedin_jobs_page(html: str) -> list:
+    """Parse a LinkedIn company jobs page.
+
+    Tries three strategies in order:
+    1. Hidden <code> elements LinkedIn uses to embed server-side JSON.
+    2. JSON-LD JobPosting structured data.
+    3. HTML job-card elements (base-search-card / result-card patterns).
+    Returns a list of normalized job dicts.
+    """
+    results = []
+
+    # Strategy 1: LinkedIn hides JSON data inside <code> tags (display:none)
+    for m in re.finditer(r'<code[^>]*>(.*?)</code>', html, re.DOTALL):
+        chunk = m.group(1).strip()
+        if not (chunk.startswith("{") or chunk.startswith("[")):
+            continue
+        try:
+            data = json.loads(chunk)
+            results.extend(_extract_linkedin_json_jobs(data))
+        except Exception:
+            pass
+    if results:
+        return results
+
+    # Strategy 2: JSON-LD JobPosting entries
+    for ld_m in re.finditer(
+        r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>', html, re.DOTALL
+    ):
+        try:
+            obj   = json.loads(ld_m.group(1))
+            items = obj if isinstance(obj, list) else [obj]
+            for item in items:
+                if isinstance(item, dict) and item.get("@type") == "JobPosting":
+                    results.append(_normalize_jsonld_job(item))
+        except Exception:
+            pass
+    if results:
+        return results
+
+    # Strategy 3: HTML job-card scraping (LinkedIn's server-rendered cards)
+    # Titles live in <h3 class="...base-search-card__title..."> or similar
+    for card_m in re.finditer(
+        r'<(?:h3|h2)[^>]+class="[^"]*(?:base-search-card__title|job-result-card__title)[^"]*"[^>]*>\s*(.*?)\s*</(?:h3|h2)>',
+        html, re.DOTALL,
+    ):
+        title = re.sub(r"<[^>]+>", "", card_m.group(1)).strip()
+        if not title:
+            continue
+        # Look for a /jobs/view/ link near the card
+        window = html[max(0, card_m.start() - 600) : card_m.end() + 600]
+        url_m  = re.search(
+            r'href="(https://www\.linkedin\.com/jobs/view/[^"?]+)"', window
+        )
+        url = url_m.group(1) if url_m else ""
+        loc_m = re.search(
+            r'<span[^>]+class="[^"]*job-result-card__location[^"]*"[^>]*>\s*(.*?)\s*</span>',
+            window, re.DOTALL,
+        )
+        loc = re.sub(r"<[^>]+>", "", loc_m.group(1)).strip() if loc_m else ""
+        results.append({
+            "role":               title,
+            "url":                url,
+            "location":           loc,
+            "department":         "",
+            "description_html":   "",
+            "description_text":   "",
+            "updated_at":         "",
+            "first_published_at": "",
+            "raw_json":           json.dumps({"title": title, "url": url}),
+        })
+    return results
+
+
+def _extract_linkedin_json_jobs(data, _depth: int = 0) -> list:
+    """Recursively scan a LinkedIn JSON blob for job-like dicts."""
+    if _depth > 8:
+        return []
+    results = []
+    if isinstance(data, list):
+        for item in data:
+            results.extend(_extract_linkedin_json_jobs(item, _depth + 1))
+    elif isinstance(data, dict):
+        title = data.get("title") or data.get("jobTitle") or ""
+        url   = (data.get("jobUrl") or data.get("applyUrl")
+                 or data.get("url") or data.get("dashEntityUrn") or "")
+        has_job_fields = title and ("jobPostingId" in data or "entityUrn" in data
+                                    or "jobUrl" in data or "applyUrl" in data)
+        if has_job_fields:
+            loc = data.get("formattedLocation") or data.get("location") or ""
+            if isinstance(loc, dict):
+                loc = loc.get("name") or ""
+            results.append({
+                "role":               str(title),
+                "url":                str(url),
+                "location":           str(loc),
+                "department":         "",
+                "description_html":   "",
+                "description_text":   "",
+                "updated_at":         "",
+                "first_published_at": "",
+                "raw_json":           json.dumps(data),
+            })
+        else:
+            for v in data.values():
+                if isinstance(v, (dict, list)):
+                    results.extend(_extract_linkedin_json_jobs(v, _depth + 1))
+    return results
+
+
+def fetch_other_jobs(company: str, page_url: str) -> list:
+    """Fetch and parse jobs from a fixed 'other' source URL.
+
+    Dispatches to the appropriate page parser based on the domain.
+    Returns list of normalized job dicts (same schema as Lever/Greenhouse).
+    """
+    raw = _fetch_url_bytes(page_url)
+    if not raw:
+        return []
+    html   = raw.decode("utf-8", errors="replace")
+    parsed = urlparse(page_url)
+    if parsed.netloc == "jobs.gem.com":
+        return _parse_gem_page(html)
+    if "linkedin.com" in parsed.netloc:
+        return _parse_linkedin_jobs_page(html)
+    if "leena.ai" in parsed.netloc:
+        return _parse_leena_page(html)
+    return _parse_leena_page(html)  # generic fallback for future sources
+
+
+def _batch_sync_other(company_name: str, jobs: list) -> tuple[int, int]:
+    """Upsert 'other' source jobs into job_postings.
+
+    Deduplicates by URL; falls back to (source, company, role, location)
+    for jobs without a URL. Status and notes are preserved on re-sync.
+    Returns (inserted, skipped).
+    """
+    inserted = 0
+    skipped  = 0
+    today    = date.today().isoformat()
+    with get_conn() as conn:
+        for job in jobs:
+            url  = (job.get("url") or "").strip()
+            role = (job.get("role") or "").strip()
+            if not role and not url:
+                skipped += 1
+                continue
+            loc = (job.get("location") or "").strip()
+            if url:
+                existing = conn.execute(
+                    "SELECT id FROM job_postings WHERE url = ?", (url,)
+                ).fetchone()
+            else:
+                existing = conn.execute(
+                    "SELECT id FROM job_postings "
+                    "WHERE source = 'other' AND company = ? AND role = ? AND location = ?",
+                    (company_name, role, loc),
+                ).fetchone()
+            if existing:
+                conn.execute(
+                    """UPDATE job_postings SET
+                        role=?, location=?, updated_at=?, first_published_at=?,
+                        department=?, description_html=?, description_text=?, raw_json=?
+                    WHERE id=?""",
+                    (
+                        role, loc,
+                        job.get("updated_at") or "",
+                        job.get("first_published_at") or "",
+                        job.get("department") or "",
+                        job.get("description_html") or "",
+                        job.get("description_text") or "",
+                        job.get("raw_json") or "",
+                        existing[0],
+                    ),
+                )
+                skipped += 1
+            else:
+                conn.execute(
+                    """INSERT INTO job_postings (
+                        company, role, url, date_added, source,
+                        location, updated_at, first_published_at, department,
+                        description_html, description_text, raw_json
+                    ) VALUES (?, ?, ?, ?, 'other', ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        company_name, role, url, today,
+                        loc,
+                        job.get("updated_at") or "",
+                        job.get("first_published_at") or "",
+                        job.get("department") or "",
+                        job.get("description_html") or "",
+                        job.get("description_text") or "",
+                        job.get("raw_json") or "",
+                    ),
+                )
+                inserted += 1
+        conn.commit()
+    if inserted:
+        get_postings.clear()
+    return inserted, skipped
+
+
+def score_all_other_jobs() -> int:
+    """Re-score every job where source='other'. Returns count scored."""
+    config = load_scoring_config()
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, role, location, description_text, employment_type "
+            "FROM job_postings WHERE source = 'other'"
+        ).fetchall()
+        for row_id, role, location, desc_text, emp_type in rows:
+            result = score_job(
+                role or "", location or "",
+                desc_text or "", emp_type or "",
+                config,
+            )
+            conn.execute(
+                """UPDATE job_postings SET
+                    fit_score=?, fit_bucket=?, fit_reason=?,
+                    fit_breakdown_json=?, hard_reject_reason=?
+                WHERE id=?""",
+                (
+                    result["fit_score"],
+                    result["fit_bucket"],
+                    result["fit_reason"],
+                    json.dumps(result["fit_breakdown"]),
+                    result["hard_reject_reason"],
+                    row_id,
+                ),
+            )
+        conn.commit()
+    get_postings.clear()
+    return len(rows)
+
+
+def _fetch_other_jobs_for_ui() -> list:
+    """Return all 'other' source job_postings rows including score columns.
+
+    Not cached — called directly from render_other_jobs_tab.
+    Returns tuples:
+      (id, company, role, url, date_added, status, location,
+       fit_score, fit_bucket, fit_reason)
+    """
+    with get_conn() as conn:
+        return conn.execute(
+            """SELECT id, company, role, url, date_added, status, location,
+                      fit_score, fit_bucket, fit_reason
+               FROM job_postings
+               WHERE source = 'other'
+               ORDER BY
+                 CASE WHEN fit_bucket = 'approved_auto_apply' THEN 0
+                      WHEN fit_bucket = 'review' THEN 1
+                      ELSE 2 END,
+                 fit_score DESC NULLS LAST,
+                 date_added DESC"""
+        ).fetchall()
+
+
+def render_more_tabs_tab():
+    st.subheader("➕ Add Job Manually")
+    st.caption("Save any job posting into the Other Jobs review flow.")
+
+    with st.form("manual_add_job_form", clear_on_submit=True):
+        c1, c2 = st.columns(2)
+        company  = c1.text_input("Company *", placeholder="Acme Corp")
+        role     = c2.text_input("Role *",    placeholder="Product Manager")
+        url      = st.text_input("Job URL",   placeholder="https://...")
+        c3, c4   = st.columns(2)
+        location = c3.text_input("Location",         placeholder="New York, NY / Remote")
+        emp_type = c4.text_input("Employment Type",  placeholder="Full-time")
+        c5, c6   = st.columns(2)
+        wp_type  = c5.text_input("Workplace Type",   placeholder="Remote / Hybrid / On-site")
+        dept     = c6.text_input("Department / Team", placeholder="Product")
+        desc     = st.text_area("Description (optional)", height=120,
+                                placeholder="Paste the job description here…")
+        submitted = st.form_submit_button("Add Job", type="primary", use_container_width=True)
+
+    if submitted:
+        company = company.strip()
+        role    = role.strip()
+        url     = url.strip()
+        if not company or not role:
+            st.error("Company and Role are required.")
+        else:
+            # Dedupe by URL if provided
+            if url:
+                with get_conn() as _c:
+                    exists = _c.execute(
+                        "SELECT id FROM job_postings WHERE url = ?", (url,)
+                    ).fetchone()
+                if exists:
+                    st.warning("A job with that URL is already saved.")
+                    return
+            today = date.today().isoformat()
+            with get_conn() as conn:
+                conn.execute(
+                    """INSERT INTO job_postings
+                        (company, role, url, date_added, source,
+                         location, employment_type, workplace_type, department,
+                         description_text, description_html)
+                       VALUES (?, ?, ?, ?, 'other', ?, ?, ?, ?, ?, ?)""",
+                    (company, role, url, today,
+                     location.strip(), emp_type.strip(), wp_type.strip(), dept.strip(),
+                     desc.strip(), desc.strip()),
+                )
+                conn.commit()
+            get_postings.clear()
+            # Score the new row immediately
+            with get_conn() as _c:
+                new_id = _c.execute(
+                    "SELECT id FROM job_postings WHERE url=? AND company=? AND role=? ORDER BY id DESC LIMIT 1",
+                    (url, company, role),
+                ).fetchone()
+            if new_id:
+                from job_fit_scorer import load_scoring_config, score_job
+                cfg = load_scoring_config()
+                result = score_job(role, location.strip(), desc.strip(), emp_type.strip(), cfg)
+                with get_conn() as _c:
+                    _c.execute(
+                        """UPDATE job_postings SET
+                            fit_score=?, fit_bucket=?, fit_reason=?,
+                            fit_breakdown_json=?, hard_reject_reason=?
+                           WHERE id=?""",
+                        (result["fit_score"], result["fit_bucket"], result["fit_reason"],
+                         json.dumps(result["fit_breakdown"]), result["hard_reject_reason"],
+                         new_id[0]),
+                    )
+                    _c.commit()
+            st.success(f"Added **{role}** at **{company}**.")
+            st.rerun()
+
+    st.markdown("---")
+
+    # ── Auto-score unscored rows ───────────────────────────────────────────────
+    with get_conn() as _conn:
+        _unscored = _conn.execute(
+            "SELECT COUNT(*) FROM job_postings WHERE source='other' AND fit_score IS NULL"
+        ).fetchone()[0]
+    if _unscored:
+        score_all_other_jobs()
+
+    if st.button("🔄 Re-score All", key="more_jobs_rescore_btn"):
+        scored = score_all_other_jobs()
+        st.success(f"{scored} jobs re-scored")
+        st.rerun()
+
+    # ── Jobs list ─────────────────────────────────────────────────────────────
+    oth_postings = _fetch_other_jobs_for_ui()
+    active_oth   = [p for p in oth_postings if p[5] not in ("Applied", "Rejected")]
+    done_oth     = [p for p in oth_postings if p[5] in ("Applied", "Rejected")]
+
+    OTH_COLS = [1.3, 1.9, 0.8, 1.0, 1.0, 0.55, 2.0, 0.5, 0.55, 0.45]
+    OTH_HDR  = ["Company", "Role", "Added", "Status", "Location", "Score", "Reason", "✓", "✗", "🗑"]
+
+    if active_oth:
+        st.subheader(f"Open Jobs ({len(active_oth)})")
+        hcols = st.columns(OTH_COLS)
+        for h, label in zip(hcols, OTH_HDR):
+            h.markdown(f"**{label}**")
+        st.markdown('<hr style="border:none;border-top:1px solid #e5e7eb;margin:2px 0 4px">',
+                    unsafe_allow_html=True)
+        for pid, co, rl, u, da, status, loc, fit_score, fit_bucket, fit_reason in active_oth:
+            cols = st.columns(OTH_COLS)
+            cols[0].markdown(f"[{co}]({u})" if u else co)
+            cols[1].write(rl)
+            cols[2].write(da)
+            _, bg, fg = STATUS_STYLE.get(status, ("bg", "#f3f4f6", "#6b7280"))
+            cols[3].markdown(
+                f'<span style="background:{bg};color:{fg};padding:2px 7px;'
+                f'border-radius:4px;font-size:0.8rem">{status}</span>',
+                unsafe_allow_html=True,
+            )
+            cols[4].write(loc or "—")
+            cols[5].markdown(_score_badge(fit_score, fit_bucket), unsafe_allow_html=True)
+            cols[6].markdown(
+                f'<span style="font-size:0.75rem;color:#6b7280">{fit_reason or "—"}</span>',
+                unsafe_allow_html=True,
+            )
+            if cols[7].button("✓", key=f"mj_app_{pid}", help="Mark Applied", type="primary"):
+                update_posting_status(pid, "Applied")
+                st.rerun()
+            if cols[8].button("✗", key=f"mj_rej_{pid}", help="Mark Rejected"):
+                update_posting_status(pid, "Rejected")
+                st.rerun()
+            if cols[9].button("🗑", key=f"mj_del_{pid}", help="Delete job"):
+                delete_posting(pid)
+                st.rerun()
+    elif not done_oth:
+        st.info("No jobs yet — add one above.")
+
+    if done_oth:
+        with st.expander(f"Applied / Rejected ({len(done_oth)})", expanded=False):
+            for pid, co, rl, u, da, status, loc, fit_score, fit_bucket, fit_reason in done_oth:
+                _, bg, fg = STATUS_STYLE.get(status, ("bg", "#f3f4f6", "#6b7280"))
+                status_badge = (
+                    f'<span style="background:{bg};color:{fg};padding:1px 6px;'
+                    f'border-radius:4px;font-size:0.78rem">{status}</span>'
+                )
+                score_html = _score_badge(fit_score, fit_bucket)
+                link = f" [↗]({u})" if u else ""
+                dcol1, dcol2 = st.columns([10, 0.6])
+                dcol1.markdown(
+                    f"**{co}** — {rl}{link} &nbsp; {status_badge} &nbsp; {score_html}",
+                    unsafe_allow_html=True,
+                )
+                if dcol2.button("🗑", key=f"mj_del_done_{pid}", help="Delete job"):
+                    delete_posting(pid)
+                    st.rerun()
+
+
+def render_other_jobs_tab():
+    # ── Auto-score any existing jobs that haven't been scored yet ──────────────
+    with get_conn() as _conn:
+        _unscored = _conn.execute(
+            "SELECT COUNT(*) FROM job_postings "
+            "WHERE source = 'other' AND fit_score IS NULL"
+        ).fetchone()[0]
+    if _unscored:
+        score_all_other_jobs()
+
+    # ── Scoring settings ───────────────────────────────────────────────────────
+    with st.expander("⚙️ Scoring Settings", expanded=False):
+        cfg = load_scoring_config()
+        sc1, sc2 = st.columns(2)
+        auto_thresh = sc1.number_input(
+            "Auto-apply threshold (score ≥)",
+            min_value=0, max_value=100,
+            value=int(cfg["thresholds"]["auto_apply"]),
+            step=1,
+            key="oth_auto_apply_threshold",
+        )
+        review_thresh = sc2.number_input(
+            "Review threshold (score ≥)",
+            min_value=0, max_value=100,
+            value=int(cfg["thresholds"]["review"]),
+            step=1,
+            key="oth_review_threshold",
+        )
+        if st.button("💾 Save & Re-score All", key="oth_rescore_btn"):
+            cfg["thresholds"]["auto_apply"] = auto_thresh
+            cfg["thresholds"]["review"]     = review_thresh
+            save_scoring_config(cfg)
+            scored = score_all_other_jobs()
+            st.success(f"Thresholds saved · {scored} jobs re-scored")
+            st.rerun()
+
+    st.markdown("---")
+
+    # ── Sync controls ──────────────────────────────────────────────────────────
+    st.subheader("Other Jobs Sync")
+    c1, c2 = st.columns([1, 3])
+    window_key = c1.selectbox("Time window", list(OTHER_TIME_WINDOWS.keys()), index=0,
+                              key="oth_time_window")
+    if c2.button("🔄 Sync Other Jobs", type="primary"):
+        window         = OTHER_TIME_WINDOWS[window_key]
+        total_inserted = 0
+        total_skipped  = 0
+        errors         = 0
+        progress       = st.progress(0)
+        n              = len(OTHER_SOURCES)
+        for i, (company, page_url) in enumerate(OTHER_SOURCES):
+            try:
+                all_jobs  = fetch_other_jobs(company, page_url)
+                if window is None:
+                    filtered = all_jobs  # "All time": skip date filter entirely
+                else:
+                    has_dates = any(
+                        j.get("updated_at") or j.get("first_published_at")
+                        for j in all_jobs
+                    )
+                    filtered = filter_jobs_by_window(all_jobs, window) if has_dates else all_jobs
+                ins, skp  = _batch_sync_other(company, filtered)
+                total_inserted += ins
+                total_skipped  += skp
+            except Exception:
+                errors += 1
+            progress.progress((i + 1) / max(n, 1))
+        scored = score_all_other_jobs()
+        st.success(
+            f"{total_inserted} new · {total_skipped} already saved · "
+            f"{scored} scored · {errors} errors"
+        )
+        st.rerun()
+
+    st.markdown("---")
+
+    # ── Synced jobs list ───────────────────────────────────────────────────────
+    oth_postings = _fetch_other_jobs_for_ui()
+    active_oth   = [p for p in oth_postings if p[5] not in ("Applied", "Rejected")]
+    done_oth     = [p for p in oth_postings if p[5] in ("Applied", "Rejected")]
+
+    OTH_COLS = [1.3, 1.9, 0.8, 1.0, 1.0, 0.55, 2.0, 0.5, 0.55]
+    OTH_HDR  = ["Company", "Role", "Added", "Status", "Location", "Score", "Reason", "✓", "✗"]
+
+    if active_oth:
+        st.subheader(f"Open Jobs ({len(active_oth)})")
+        hcols = st.columns(OTH_COLS)
+        for h, label in zip(hcols, OTH_HDR):
+            h.markdown(f"**{label}**")
+        st.markdown(
+            '<hr style="border:none;border-top:1px solid #e5e7eb;margin:2px 0 4px">',
+            unsafe_allow_html=True,
+        )
+        for pid, company, role, url, date_added, status, location, fit_score, fit_bucket, fit_reason in active_oth:
+            cols = st.columns(OTH_COLS)
+            cols[0].markdown(f"[{company}]({url})" if url else company)
+            cols[1].write(role)
+            cols[2].write(date_added)
+            _, bg, fg = STATUS_STYLE.get(status, ("bg", "#f3f4f6", "#6b7280"))
+            cols[3].markdown(
+                f'<span style="background:{bg};color:{fg};padding:2px 7px;'
+                f'border-radius:4px;font-size:0.8rem">{status}</span>',
+                unsafe_allow_html=True,
+            )
+            cols[4].write(location or "—")
+            cols[5].markdown(_score_badge(fit_score, fit_bucket), unsafe_allow_html=True)
+            cols[6].markdown(
+                f'<span style="font-size:0.75rem;color:#6b7280">{fit_reason or "—"}</span>',
+                unsafe_allow_html=True,
+            )
+            if cols[7].button("✓", key=f"oth_app_{pid}", help="Mark Applied", type="primary"):
+                update_posting_status(pid, "Applied")
+                st.rerun()
+            if cols[8].button("✗", key=f"oth_rej_{pid}", help="Mark Rejected"):
+                update_posting_status(pid, "Rejected")
+                st.rerun()
+    elif not done_oth:
+        st.info("No open Other Jobs. Click Sync to pull the latest postings.")
+
+    if done_oth:
+        with st.expander(f"Applied / Rejected ({len(done_oth)})", expanded=False):
+            for pid, company, role, url, date_added, status, location, fit_score, fit_bucket, fit_reason in done_oth:
+                _, bg, fg = STATUS_STYLE.get(status, ("bg", "#f3f4f6", "#6b7280"))
+                status_badge = (
+                    f'<span style="background:{bg};color:{fg};padding:1px 6px;'
+                    f'border-radius:4px;font-size:0.78rem">{status}</span>'
+                )
+                score_html = _score_badge(fit_score, fit_bucket)
+                link       = f" [↗]({url})" if url else ""
+                st.markdown(
+                    f"**{company}** — {role}{link} &nbsp; {status_badge} &nbsp; {score_html}",
+                    unsafe_allow_html=True,
+                )
+
+    st.markdown("---")
+
+    # ── Sources panel ──────────────────────────────────────────────────────────
+    st.subheader(f"Sources ({len(OTHER_SOURCES)})")
+    for company, page_url in OTHER_SOURCES:
+        st.markdown(f"**{company}** — [↗]({page_url})")
+
+
 # ── Jobs Tab UI ───────────────────────────────────────────────────────────────
 
 JCOLS    = [1.6, 2.0, 1.1, 1.6, 1.4, 2.2, 1.5, 0.6]
@@ -2087,7 +4131,7 @@ def render_jobs_tab():
         )
     st.markdown('<hr style="border:none;border-top:1.5px solid #e5e7eb;margin:4px 0 6px">', unsafe_allow_html=True)
 
-    for pid, company, role, url, date_added, status, notes in postings:
+    for pid, company, role, url, date_added, status, notes, *_ in postings:
         _, bg, fg = STATUS_STYLE.get(status, ("bg", "#f3f4f6", "#6b7280"))
         status_badge = (
             f'<span style="display:inline-block;padding:2px 10px;border-radius:20px;'
@@ -2109,7 +4153,7 @@ def render_jobs_tab():
         row[5].markdown(note_html, unsafe_allow_html=True)
 
         if status != "Applied":
-            if row[6].button("✓ Applied", key=f"app_{pid}", type="primary", help="Mark applied & sync company date"):
+            if row[6].button("✓ Applied", key=f"job_app_{pid}", type="primary", help="Mark applied & sync company date"):
                 mark_posting_applied(pid, company)
                 st.rerun()
         else:
@@ -2126,132 +4170,242 @@ def render_jobs_tab():
 @st.cache_data(ttl=300)
 def _load_stats_data():
     with get_conn() as conn:
-        return conn.execute(
-            "SELECT company_name, job_title, applied_date, rejected_at "
-            "FROM applications WHERE applied_date IS NOT NULL ORDER BY applied_date DESC"
+        # One row per confirmation email (= one application submitted)
+        conf_rows = conn.execute(
+            "SELECT ec.email_date, COALESCE(a.company_name, '') "
+            "FROM email_classifications ec "
+            "LEFT JOIN applications a ON ec.application_id = a.id "
+            "WHERE ec.label = 'confirmation' ORDER BY ec.email_date DESC"
         ).fetchall()
+        # One row per rejection email
+        rej_rows = conn.execute(
+            "SELECT ec.email_date, COALESCE(a.company_name, '') "
+            "FROM email_classifications ec "
+            "LEFT JOIN applications a ON ec.application_id = a.id "
+            "WHERE ec.label = 'rejection' ORDER BY ec.email_date DESC"
+        ).fetchall()
+        # Application-level timing for days-to-rejection stats
+        timing_rows = conn.execute(
+            "SELECT applied_date, rejected_at "
+            "FROM applications WHERE applied_date IS NOT NULL AND rejected_at IS NOT NULL"
+        ).fetchall()
+        # Active apps (confirmed, not yet rejected) for pipeline aging
+        active_rows = conn.execute(
+            "SELECT company_name, applied_date "
+            "FROM applications WHERE applied_date IS NOT NULL AND rejected_at IS NULL"
+        ).fetchall()
+    return conf_rows, rej_rows, timing_rows, active_rows
 
 
 def render_stats_tab():
     st.subheader("Application Stats")
 
-    apps_raw = _load_stats_data()
+    conf_rows, rej_rows, timing_rows, active_rows = _load_stats_data()
 
-    if not apps_raw:
+    if not conf_rows and not rej_rows:
         st.info("No data yet — run Gmail Sync on tracked companies to populate this tab.")
         return
 
-    df = pd.DataFrame(apps_raw, columns=["company", "job_title", "applied_date", "rejected_at"])
-    df["applied_date"] = pd.to_datetime(df["applied_date"], errors="coerce")
-    df["rejected_at"]  = pd.to_datetime(df["rejected_at"],  errors="coerce")
-    df = df.dropna(subset=["applied_date"])
+    conf_df = pd.DataFrame(conf_rows, columns=["applied_date", "company"])
+    rej_df  = pd.DataFrame(rej_rows,  columns=["rejected_at",  "company"])
 
-    today    = pd.Timestamp.today().normalize()
-    df["days_ago"] = (today - df["applied_date"]).dt.days
+    conf_df["applied_date"] = pd.to_datetime(conf_df["applied_date"], errors="coerce")
+    rej_df["rejected_at"]   = pd.to_datetime(rej_df["rejected_at"],   errors="coerce")
 
-    total    = len(df)
-    active   = int(df["rejected_at"].isna().sum())
-    rej_df   = df.dropna(subset=["rejected_at"]).copy()
-    rej_df["days_to_reject"] = (rej_df["rejected_at"] - rej_df["applied_date"]).dt.days.clip(lower=0)
+    conf_df = conf_df.dropna(subset=["applied_date"])
+    rej_df  = rej_df.dropna(subset=["rejected_at"])
+
+    today = pd.Timestamp.today().normalize()
+    conf_df["days_ago"] = (today - conf_df["applied_date"]).dt.days
+
+    total  = len(conf_df)
+    rej_ct = len(rej_df)
+    active = max(total - rej_ct, 0)
 
     # ── Summary cards ──
     c1, c2, c3 = st.columns(3)
     c1.metric("Total Applications", total)
     c2.metric("Active",             active)
-    c3.metric("Rejected",           len(rej_df))
+    c3.metric("Rejected",           rej_ct)
 
-    # ── Time-to-rejection metrics ──
-    if not rej_df.empty:
-        st.markdown("")
-        avg_rej = rej_df["days_to_reject"].mean()
-        med_rej = rej_df["days_to_reject"].median()
-        pct_3d  = (rej_df["days_to_reject"] <= 3).mean()
-        t1, t2, t3 = st.columns(3)
-        t1.metric("Avg days to rejection",    f"{avg_rej:.0f}d")
-        t2.metric("Median days to rejection", f"{med_rej:.0f}d")
-        t3.metric("Rejected within 3 days",   f"{pct_3d:.0%}",
-                  help="High % may indicate ATS/resume screening rather than manual review")
+    # ── Time-to-rejection metrics (application-level timing) ──
+    if timing_rows:
+        timing_df = pd.DataFrame(timing_rows, columns=["applied_date", "rejected_at"])
+        timing_df["applied_date"] = pd.to_datetime(timing_df["applied_date"], errors="coerce")
+        timing_df["rejected_at"]  = pd.to_datetime(timing_df["rejected_at"],  errors="coerce")
+        timing_df = timing_df.dropna()
+        if not timing_df.empty:
+            timing_df["days_to_reject"] = (timing_df["rejected_at"] - timing_df["applied_date"]).dt.days.clip(lower=0)
+            st.markdown("")
+            avg_rej = timing_df["days_to_reject"].mean()
+            med_rej = timing_df["days_to_reject"].median()
+            pct_3d  = (timing_df["days_to_reject"] <= 3).mean()
+            t1, t2, t3 = st.columns(3)
+            t1.metric("Avg days to rejection",    f"{avg_rej:.0f}d")
+            t2.metric("Median days to rejection", f"{med_rej:.0f}d")
+            t3.metric("Rejected within 3 days",   f"{pct_3d:.0%}",
+                      help="High % may indicate ATS/resume screening rather than manual review")
 
     st.markdown("---")
 
-    # ── Weekly chart: applications + rejections (last 12 weeks) ──
-    df12 = df[df["days_ago"] <= 84].copy()
-    if not df12.empty:
-        st.markdown("**Last 12 weeks**")
-        df12["week"] = df12["applied_date"].dt.to_period("W").apply(lambda p: p.start_time)
-        weekly_apps = df12.groupby("week").size().rename("Applied")
+    # ── Chart: applications + rejections (toggled view) ──
+    chart_view = st.radio(
+        "chart_view", ["Last 14 days", "Last 30 days", "Last 12 weeks"],
+        horizontal=True, label_visibility="collapsed", key="stats_chart_view",
+    )
 
-        # Rejections bucketed by rejection date (not applied date)
+    if chart_view in ("Last 14 days", "Last 30 days"):
+        n_days   = 14 if chart_view == "Last 14 days" else 30
+        _window_applied  = int((conf_df["days_ago"] <= n_days - 1).sum())
+        _window_rejected = int((rej_df["rejected_at"] >= (today - pd.Timedelta(days=n_days - 1))).sum())
+        _wc1, _wc2 = st.columns(2)
+        _wc1.metric(f"Applied (last {n_days}d)",   _window_applied)
+        _wc2.metric(f"Rejected (last {n_days}d)",  _window_rejected)
+        all_days = pd.date_range(end=today, periods=n_days, freq="D")
+
+        daily_apps = (
+            conf_df[conf_df["days_ago"] <= n_days - 1]
+            .groupby(conf_df["applied_date"].dt.normalize())
+            .size()
+            .rename("Applied")
+        )
+        rej_win   = rej_df[rej_df["rejected_at"] >= (today - pd.Timedelta(days=n_days - 1))].copy()
+        daily_rej = (
+            rej_win.groupby(rej_win["rejected_at"].dt.normalize()).size().rename("Rejections")
+            if not rej_win.empty else pd.Series(dtype=int, name="Rejections")
+        )
+
+        daily = pd.concat([daily_apps, daily_rej], axis=1).fillna(0).astype(int)
+        daily = daily.reindex(all_days, fill_value=0)
+        chart_reset = daily.reset_index().rename(columns={"index": "day"})
+        chart_reset["label"] = chart_reset["day"].apply(lambda d: f"{d.month}/{d.day}")
+        label_order = chart_reset["label"].tolist()
+        chart_long = chart_reset.melt(id_vars=["day", "label"], var_name="Type", value_name="Count")
+
+    else:  # Last 12 weeks
+        _window_applied  = int((conf_df["days_ago"] <= 84).sum())
+        _window_rejected = int((rej_df["rejected_at"] >= (today - pd.Timedelta(weeks=12))).sum())
+        _wc1, _wc2 = st.columns(2)
+        _wc1.metric("Applied (last 12wk)",   _window_applied)
+        _wc2.metric("Rejected (last 12wk)",  _window_rejected)
+        df12 = conf_df[conf_df["days_ago"] <= 84].copy()
+        weekly_apps = (
+            df12.groupby(df12["applied_date"].dt.to_period("W").apply(lambda p: p.start_time))
+            .size().rename("Applied")
+            if not df12.empty else pd.Series(dtype=int, name="Applied")
+        )
         rej12 = rej_df[rej_df["rejected_at"] >= (today - pd.Timedelta(weeks=12))].copy()
-        if not rej12.empty:
-            rej12["week"] = rej12["rejected_at"].dt.to_period("W").apply(lambda p: p.start_time)
-            weekly_rej = rej12.groupby("week").size().rename("Rejections")
-        else:
-            weekly_rej = pd.Series(dtype=int, name="Rejections")
-
+        weekly_rej = (
+            rej12.groupby(rej12["rejected_at"].dt.to_period("W").apply(lambda p: p.start_time))
+            .size().rename("Rejections")
+            if not rej12.empty else pd.Series(dtype=int, name="Rejections")
+        )
         weekly = pd.concat([weekly_apps, weekly_rej], axis=1).fillna(0).astype(int)
-
-        # Fill all 12 weeks so the chart always shows a full grid
         this_monday = today - pd.Timedelta(days=today.weekday())
         all_mondays = pd.date_range(end=this_monday, periods=12, freq="W-MON")
         weekly = weekly.reindex(all_mondays, fill_value=0)
+        chart_reset = weekly.reset_index().rename(columns={"index": "week"})
+        chart_reset["label"] = chart_reset["week"].apply(lambda d: f"{d.month}/{d.day}")
+        label_order = chart_reset["label"].tolist()
+        chart_long = chart_reset.melt(id_vars=["week", "label"], var_name="Type", value_name="Count")
 
-        # Build long-format DataFrame with m/d labels in chronological order
-        weekly_reset = weekly.reset_index().rename(columns={"index": "week"})
-        weekly_reset["label"] = weekly_reset["week"].apply(lambda d: f"{d.month}/{d.day}")
-        label_order = weekly_reset["label"].tolist()
-
-        weekly_long = weekly_reset.melt(id_vars=["week", "label"],
-                                        var_name="Type", value_name="Count")
-
-        chart = (
-            alt.Chart(weekly_long)
-            .mark_bar()
-            .encode(
-                x=alt.X("label:N", title=None, sort=label_order,
-                         axis=alt.Axis(labelAngle=0)),
-                xOffset=alt.XOffset("Type:N",
-                                    scale=alt.Scale(domain=["Applied", "Rejections"])),
-                y=alt.Y("Count:Q", title="Count", axis=alt.Axis(tickMinStep=1)),
-                color=alt.Color(
-                    "Type:N",
-                    scale=alt.Scale(domain=["Applied", "Rejections"],
-                                    range=["#3b82f6", "#ef4444"]),
-                    legend=alt.Legend(orient="top", title=None),
-                ),
-            )
-            .properties(height=250)
+    st.altair_chart(
+        alt.Chart(chart_long)
+        .mark_bar()
+        .encode(
+            x=alt.X("label:N", title=None, sort=label_order, axis=alt.Axis(labelAngle=0)),
+            xOffset=alt.XOffset("Type:N", scale=alt.Scale(domain=["Applied", "Rejections"])),
+            y=alt.Y("Count:Q", title="Count", axis=alt.Axis(tickMinStep=1)),
+            color=alt.Color(
+                "Type:N",
+                scale=alt.Scale(domain=["Applied", "Rejections"], range=["#3b82f6", "#ef4444"]),
+                legend=alt.Legend(orient="top", title=None),
+            ),
         )
-        st.altair_chart(chart, use_container_width=True)
+        .properties(height=250),
+        use_container_width=True,
+    )
 
     st.markdown("")
 
     # ── Velocity ──
-    last7   = int((df["days_ago"] <= 7).sum())
-    v1, v2  = st.columns(2)
+    last7  = int((conf_df["days_ago"] <= 7).sum())
+    v1, v2 = st.columns(2)
     v1.metric("Applied last 7 days", last7)
-    sorted_dates = df["applied_date"].sort_values()
+    sorted_dates = conf_df["applied_date"].sort_values()
     if len(sorted_dates) > 1:
         avg_gap = sorted_dates.diff().dt.days.dropna().mean()
         v2.metric("Avg days between apps", f"{avg_gap:.1f}d")
 
     st.markdown("---")
 
-    # ── Pipeline aging (active apps only) ──
-    active_df = df[df["rejected_at"].isna()].copy()
-    if not active_df.empty:
-        st.markdown("**Active pipeline**")
+    # ── Pipeline aging (active apps from applications table) ──
+    if active_rows:
+        active_df = pd.DataFrame(active_rows, columns=["company", "applied_date"])
+        active_df["applied_date"] = pd.to_datetime(active_df["applied_date"], errors="coerce")
+        active_df = active_df.dropna(subset=["applied_date"])
+        if not active_df.empty:
+            active_df["days_ago"] = (today - active_df["applied_date"]).dt.days
+            st.markdown("**Active pipeline**")
 
-        def _simple_bucket(d):
-            if d <= 7:  return "0–7d"
-            if d <= 14: return "7–14d"
-            return "14+d"
+            def _simple_bucket(d):
+                if d <= 7:  return "0–7d"
+                if d <= 14: return "7–14d"
+                return "14+d"
 
-        active_df["Bucket"] = active_df["days_ago"].apply(_simple_bucket)
-        bucket_order  = ["0–7d", "7–14d", "14+d"]
-        bucket_counts = active_df["Bucket"].value_counts().reindex(bucket_order, fill_value=0)
-        st.bar_chart(bucket_counts.rename("Active Applications"))
+            active_df["Bucket"] = active_df["days_ago"].apply(_simple_bucket)
+            bucket_order  = ["0–7d", "7–14d", "14+d"]
+            bucket_counts = active_df["Bucket"].value_counts().reindex(bucket_order, fill_value=0)
+            st.bar_chart(bucket_counts.rename("Active Applications"))
 
+    st.markdown("---")
+
+    # ── All applications detail table ──
+    st.markdown("**All applications**")
+    col_f, _ = st.columns([1, 3])
+    with col_f:
+        detail_days = st.selectbox(
+            "Since",
+            options=[14, 30, 60, 90, 180, 365],
+            index=2,
+            format_func=lambda d: f"Last {d} days",
+            key="stats_detail_days",
+            label_visibility="collapsed",
+        )
+
+    cutoff = (today - pd.Timedelta(days=detail_days)).date()
+    with get_conn() as _conn:
+        detail_rows = _conn.execute(
+            "SELECT id, company_name, job_title, applied_date, rejected_at "
+            "FROM applications WHERE applied_date IS NOT NULL "
+            "AND job_title IS NOT NULL AND TRIM(job_title) != '' AND job_title != '(unknown)' "
+            "AND applied_date >= ? "
+            "ORDER BY applied_date DESC",
+            (cutoff.isoformat(),),
+        ).fetchall()
+
+    if detail_rows:
+        hdr = st.columns([3, 3, 2, 2, 1])
+        for col, label in zip(hdr, ["Company", "Job Title", "Applied", "Rejected", ""]):
+            col.markdown(f"**{label}**")
+        st.divider()
+        for app_id, company, title, applied, rejected in detail_rows:
+            applied_str  = str(applied)[:10]  if applied  else "—"
+            rejected_str = str(rejected)[:10] if rejected else "—"
+            row = st.columns([3, 3, 2, 2, 1])
+            row[0].write(company)
+            row[1].write(title)
+            row[2].write(applied_str)
+            row[3].write(rejected_str)
+            if row[4].button("🗑", key=f"del_app_{app_id}", help="Delete this entry"):
+                with get_conn() as _c:
+                    _c.execute("DELETE FROM email_classifications WHERE application_id=?", (app_id,))
+                    _c.execute("DELETE FROM applications WHERE id=?", (app_id,))
+                    _c.commit()
+                _load_stats_data.clear()
+                st.rerun()
+    else:
+        st.info(f"No applications with titles in the last {detail_days} days.")
 
 
 def _age_badge_html(d):
@@ -2490,11 +4644,140 @@ Gmail sync is free to set up through Google Cloud.
 4. Done! A `token.json` file is saved so you won't need to authorize again
         """)
 
-    with st.expander("② Keeping your data private", expanded=False):
+    with st.expander("② Groq API — smarter job title extraction (free)", expanded=False):
+        st.markdown("""
+Groq uses Llama 3 to extract the exact role title from your confirmation emails (e.g. *"Senior PM, Platform"*) instead of relying on regex patterns.
+
+**Getting a free API key:**
+1. Go to **[console.groq.com/keys](https://console.groq.com/keys)**
+2. Sign up / sign in
+3. Click **Create API Key** — copy the key (starts with `gsk_...`)
+4. Paste it below and click **Save**
+
+The free tier gives you **14,400 requests/day** — more than enough for email syncing.
+Your key is saved to `config.json` (already in `.gitignore` so it won't be committed).
+        """)
+
+        current_key = _get_llm_key()
+        if current_key:
+            st.success(f"API key configured (ends in `...{current_key[-4:]}`)")
+        else:
+            st.info("No key set — job titles will use regex extraction instead.")
+
+        new_key = st.text_input("Groq API Key", type="password",
+                                placeholder="gsk_...", key="groq_key_input")
+        col_save, col_clear, _ = st.columns([1, 1, 4])
+        if col_save.button("Save Key", key="groq_save_btn") and new_key.strip():
+            _save_config({"groq_api_key": new_key.strip()})
+            st.success("Saved! Next sync will use Groq for title extraction.")
+            st.rerun()
+        if col_clear.button("Clear Key", key="groq_clear_btn") and current_key:
+            _save_config({"groq_api_key": ""})
+            st.rerun()
+
+        ai_classify_enabled = bool(_load_config().get("groq_classify_emails", False))
+        new_ai_classify = st.toggle(
+            "Use Groq AI to classify uncertain emails",
+            value=ai_classify_enabled,
+            disabled=not current_key,
+            help="When enabled, emails where the rule-based classifier is not confident get sent to Groq to determine if they're a rejection, confirmation, or interview.",
+        )
+        if new_ai_classify != ai_classify_enabled:
+            _save_config({"groq_classify_emails": new_ai_classify})
+            st.rerun()
+
+        st.markdown("---")
+        st.markdown("**Retro-fill missing titles** — fetches each email from Gmail (any label) and uses Groq to extract the role title.")
+        with get_conn() as _conn:
+            _missing = _conn.execute(
+                "SELECT a.id, a.company_name, "
+                "  COALESCE(a.email_subject, ec.subject) as subject, "
+                "  COALESCE(a.source_confirmation_msg_id, ec.gmail_msg_id) as msg_id "
+                "FROM applications a "
+                "LEFT JOIN email_classifications ec ON ec.application_id = a.id "
+                "WHERE a.job_title IS NULL "
+                "GROUP BY a.id"
+            ).fetchall()
+        st.caption(f"{len(_missing)} application(s) with no title")
+        if current_key and _missing:
+            if st.button(f"Fill {len(_missing)} missing titles", key="gemini_retro_btn"):
+                # Get Gmail service once for all fetches
+                _gmail_svc = None
+                if GMAIL_AVAILABLE:
+                    try:
+                        _gmail_svc = build("gmail", "v1", credentials=_get_gmail_credentials())
+                    except Exception:
+                        pass
+
+                progress = st.progress(0)
+                status   = st.empty()
+                log_area = st.empty()
+                filled = 0
+                log_lines = []
+                for idx, (app_id, company, subj, msg_id) in enumerate(_missing):
+                    status.caption(f"Processing {idx + 1}/{len(_missing)}: {company}")
+                    body = ""
+                    if not _gmail_svc:
+                        fetch_note = "⚠ no gmail"
+                    elif not msg_id:
+                        fetch_note = "⚠ no msg_id"
+                    else:
+                        fetch_note = None
+                    if _gmail_svc and msg_id:
+                        try:
+                            msg  = _gmail_svc.users().messages().get(
+                                userId="me", id=msg_id, format="full"
+                            ).execute()
+                            body = _extract_email_body(msg["payload"])
+                            fetch_note = f"fetched (body len={len(body)})"
+                            if not subj:
+                                hdrs = {h["name"]: h["value"]
+                                        for h in msg["payload"].get("headers", [])}
+                                subj = hdrs.get("Subject", "")
+                        except Exception as _e:
+                            err_str = str(_e).lower()
+                            fetch_note = f"error: {str(_e)[:80]}"
+                            if "404" in err_str or "not found" in err_str:
+                                with get_conn() as _c:
+                                    _c.execute(
+                                        "UPDATE applications SET job_title='(unknown)' WHERE id=?",
+                                        (app_id,),
+                                    )
+                                    _c.commit()
+                                log_lines.append(f"✗ {company} → email deleted, marked unknown")
+                                log_area.text("\n".join(log_lines[-20:]))
+                                progress.progress((idx + 1) / len(_missing))
+                                continue
+                    title = _extract_job_title_llm(subj or "", body)
+                    body_preview = (body or "")[:120].replace("\n", " ").strip()
+                    if title:
+                        with get_conn() as _c:
+                            _c.execute(
+                                "UPDATE applications SET job_title=?, job_title_normalized=? WHERE id=?",
+                                (title, _normalize_title(title), app_id),
+                            )
+                            _c.commit()
+                        filled += 1
+                        log_lines.append(f"✓ {company} → {title}")
+                        log_lines.append(f"  gmail: {fetch_note} | subj: {subj}")
+                        log_lines.append(f"  body: {body_preview or '(none)'}")
+                    else:
+                        log_lines.append(f"– {company} → no title found")
+                        log_lines.append(f"  gmail: {fetch_note} | subj: {subj}")
+                        log_lines.append(f"  body: {body_preview or '(none)'}")
+                    log_area.text("\n".join(log_lines[-20:]))
+                    progress.progress((idx + 1) / len(_missing))
+                _load_stats_data.clear()
+                status.empty()
+                log_area.text_area("Full log", "\n".join(log_lines), height=300, key="retro_log_full")
+                st.success(f"Done — filled {filled} of {len(_missing)} titles.")
+
+    with st.expander("③ Keeping your data private", expanded=False):
         st.markdown("""
 These files live only on your computer and should never be shared:
 - `credentials.json` — your Google OAuth credentials
 - `token.json` — your Gmail auth token
+- `config.json` — your Gemini API key
 - `job_tracker.db` — your personal data
 
 If you ever push code changes back to GitHub, these are already listed in `.gitignore` so they won't be included.
@@ -2632,9 +4915,10 @@ def main():
     st.caption(f"Today · {date.today().strftime('%B %d, %Y')}")
     st.markdown("<br>", unsafe_allow_html=True)
 
-    tab_view, tab_add, tab_qa, tab_jobs, tab_stats, tab_gmail, tab_reject, tab_setup = st.tabs([
-        "📋  Companies", "➕  Add Company", "💬  Q&A", "🎯  High-Effort Jobs", "📊  Stats",
-        "📧  Gmail Sync", "❌  Rejections", "⚙️  Gmail Setup",
+    tab_view, tab_add, tab_gh, tab_lv, tab_more, tab_stats, tab_gmail, tab_reject, tab_setup = st.tabs([
+        "📋  Companies", "➕  Add Company", "🌿  Greenhouse", "🔧  Lever",
+        "📌  More Jobs",
+        "📊  Stats", "📧  Gmail Sync", "❌  Rejections", "⚙️  Gmail Setup",
     ])
 
     with tab_view:
@@ -2643,11 +4927,14 @@ def main():
     with tab_add:
         render_add_tab()
 
-    with tab_qa:
-        render_qa_tab()
+    with tab_gh:
+        render_greenhouse_tab()
 
-    with tab_jobs:
-        render_jobs_tab()
+    with tab_lv:
+        render_lever_tab()
+
+    with tab_more:
+        render_more_tabs_tab()
 
     with tab_stats:
         render_stats_tab()
@@ -2660,6 +4947,46 @@ def main():
 
     with tab_setup:
         render_setup_tab()
+
+    # ── Main tab routing via URL query params ──
+    # On load: click the tab indicated by ?page=  (e.g. ?page=stats)
+    # On click: update the URL so refreshing / sharing lands on the same tab.
+    _PAGE_KEYS = ["companies", "add", "qa", "jobs", "greenhouse", "lever", "more", "stats", "gmail", "rejections", "setup"]
+    _current_page = st.query_params.get("page", "companies")
+    _page_idx = _PAGE_KEYS.index(_current_page) if _current_page in _PAGE_KEYS else 0
+    _st_components.html(f"""<script>
+    (function() {{
+        var PAGE_KEYS = {_PAGE_KEYS};
+        var doc = window.parent.document;
+
+        function mainTabs() {{
+            // Target the first stTabs group (main nav), not inner sub-tabs
+            return doc.querySelectorAll('.stTabs [data-baseweb="tab-list"]:first-of-type [data-baseweb="tab"]');
+        }}
+
+        // Restore tab from URL on initial load
+        var restoreIdx = {_page_idx};
+        if (restoreIdx > 0) {{
+            setTimeout(function() {{
+                var tabs = mainTabs();
+                if (tabs[restoreIdx]) tabs[restoreIdx].click();
+            }}, 120);
+        }}
+
+        // Update URL when a main tab is clicked (debounced to avoid loop)
+        var _settingTab = false;
+        setTimeout(function() {{
+            mainTabs().forEach(function(tab, i) {{
+                tab.addEventListener("click", function() {{
+                    if (_settingTab) return;
+                    var url = new URL(window.parent.location.href);
+                    url.searchParams.set("page", PAGE_KEYS[i] || "companies");
+                    window.parent.history.pushState({{}}, "", url.toString());
+                }});
+            }});
+        }}, 200);
+    }})();
+    </script>""", height=0)
 
 
 if __name__ == "__main__":

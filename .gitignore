@@ -1,11 +1,24 @@
 # Secrets — never commit these
 credentials.json
 token.json
+config.json
+apply_profile.json
 
 # Database — contains your personal data
 job_tracker.db
 
+# Reports / exports — generated output, may contain personal data
+*.csv
+*.log
+gh_apply_debug.log
+
+# Claude settings — local only
+.claude/settings.local.json
+
 # Python
 __pycache__/
 *.pyc
+*.pyo
 .env
+.venv/
+venv/

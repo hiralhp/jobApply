@@ -60,6 +60,15 @@ REJECTION_PHRASES = [
     ("not selected for the next round", 10),  # Spotify: "your resume was not selected for the next round"
     ("concluding our search", 9),             # Gemini: "are concluding our search at this time"
     ("found a finalist", 8),                  # Gemini: "found a finalist for this position"
+    ("unable to find a good match", 9),       # Jane Street: "unable to find a good match for your skills"
+    ("best of luck in your search", 9),       # Jane Street / generic: never in a confirmation
+    ("best of luck in your job search", 9),   # variant
+    ("retain your resume in our files", 7),   # "we will retain your resume" = polite no
+    ("retain your resume", 6),                # shorter variant
+    ("does not support relocation", 10),      # EA: "position does not support relocation or immigration"
+    ("does not support immigration", 10),     # EA variant
+    ("does not support visa sponsorship", 10),
+    ("unable to sponsor", 9),                 # generic visa/sponsorship rejection
 ]
 
 CONFIRMATION_PHRASES = [
@@ -117,6 +126,14 @@ REJECTION_PATTERNS: list = [
     (_re.compile(r"\bwon't be proceeding with your\b"),                                       9),
     # "no longer accepting candidates/applications/resumes" (TelevisaUnivision)
     (_re.compile(r"\bno longer accepting (?:candidates|applications|resumes)\b"),             7),
+    # "unable to find a good match for your skills/credentials" (Jane Street)
+    (_re.compile(r"\bunable to find a\b.{0,20}\bmatch\b"),                                   9),
+    # "best of luck in your search" — universal rejection sign-off
+    (_re.compile(r"\bbest of luck in your (?:search|job search)\b"),                         9),
+    # "does not support relocation/immigration/visa sponsorship" (EA)
+    (_re.compile(r"\bdoes not support (?:relocation|immigration|visa(?: sponsorship)?|work authorization)\b"), 10),
+    # "unable to offer/provide visa/work sponsorship"
+    (_re.compile(r"\bunable to (?:offer|provide) (?:visa |work )?sponsorship\b"),             9),
 ]
 
 # Patterns unambiguous enough to override confirmation score entirely.
@@ -137,6 +154,10 @@ STRONG_REJECTION_PATTERNS: list = [
     _re.compile(r"\bnot selected for the next round\b"),      # (Spotify)
     _re.compile(r"\bconcluding (?:our|the) search\b"),        # (Gemini)
     _re.compile(r"\bfound a finalist\b"),                     # (Gemini)
+    _re.compile(r"\bunable to find a\b.{0,20}\bmatch\b"),     # (Jane Street)
+    _re.compile(r"\bbest of luck in your (?:search|job search)\b"),  # (Jane Street / generic)
+    _re.compile(r"\bdoes not support (?:relocation|immigration|visa(?: sponsorship)?|work authorization)\b"),  # (EA)
+    _re.compile(r"\bunable to (?:offer|provide) (?:visa |work )?sponsorship\b"),  # generic sponsorship
 ]
 
 UPDATE_PHRASES = [
